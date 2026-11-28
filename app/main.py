@@ -1,0 +1,1183 @@
+"""FastAPI application and HTTP API."""
+
+from __future__ import annotations
+
+import base64
+import asyncio
+import posixpath
+import httpx
+import copy
+import logging
+import os
+import threading
+import time
+import secrets
+import shutil
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .cd2_monitor import CD2Monitor, test_cd2
+from .cd2_grpc import download_url, find_file, force_expire_dir_cache, list_subfiles
+from .config import Settings, SettingsError
+from .db import Database
+from .jobs import JobManager
+from .naming import parse_release_name
+from .probe import ProbeError, ProbeRunner
+from .probe import ffprobe as ff
+from .probe import mediainfo as mi
+from .renamer import PlanError, PlanStore, apply_plan, build_plan, build_plan_cd2, undo_batch
+from .scanner import scan_cd2, scan_root
+from .template_preview import preview_templates
+from .tmdb import TMDBClient, TMDBError
+
+log = logging.getLogger("my-rename")
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
+
+def _default_data_dir() -> str:
+    explicit = os.environ.get("DATA_DIR") or os.environ.get("MYRENAME_DATA") or os.environ.get("NANRENAME_DATA")
+    if explicit:
+        return explicit
+    if os.path.isdir("/data") and os.access("/data", os.W_OK):
+        return "/data"
+    return os.path.join(os.getcwd(), "data")
+
+
+def _engine_status() -> dict:
+    return {
+        "ffprobe": {
+            "available": ff.available(),
+            "version": ff.ffprobe_version(),
+        },
+        "mediainfo": {
+            "available": mi.available(),
+            "version": mi.mediainfo_version(),
+        },
+    }
+
+
+def _root_status(root: dict, *, native: bool = False) -> dict:
+    path = root["path"]
+    local_exists = os.path.isdir(path)
+    remote = bool(native) or (not local_exists and str(path).startswith("/"))
+    exists = local_exists or remote
+    writable = True if remote else (os.access(path, os.W_OK) if local_exists else False)
+    free_gb = None
+    if local_exists and not remote:
+        try:
+            free_gb = round(shutil.disk_usage(path).free / (1024 ** 3), 1)
+        except OSError:
+            free_gb = None
+    return {
+        "name": root.get("name", ""),
+        "path": path,
+        "provider": root.get("provider", "cd2"),
+        "exists": exists,
+        "writable": writable,
+        "remote": remote,
+        "is_mount": local_exists and os.path.ismount(path),
+        "free_gb": free_gb,
+    }
+
+
+def _make_probe(settings: Settings, db: Database) -> ProbeRunner:
+    return ProbeRunner(
+        timeout=float(settings.data["probe_timeout"]),
+        ffprobe_timeout=float(settings.data.get("ffprobe_timeout", 3)),
+        deep_hdr=str(settings.data["deep_hdr"]),
+        prefer_lang=str(settings.data["audio_prefer_lang"]),
+        cache=db,
+        read_mb=int(settings.data.get("probe_read_mb", 64)),
+    )
+
+
+def _make_tmdb(settings: Settings, db: Database) -> TMDBClient:
+    return TMDBClient(
+        settings.tmdb_token,
+        language=settings.data["tmdb_language"],
+        fallback_language=settings.data["tmdb_fallback_language"],
+        db=db,
+        proxy=str(settings.data.get("proxy_url") or ""),
+    )
+
+
+# ---------------------------------------------------------------------------
+# request models
+# ---------------------------------------------------------------------------
+
+
+class ScanRequest(BaseModel):
+    root: str
+    fast: bool = False
+    mode: str = "organize"
+    auto_organize: bool = False
+    target_root: str | None = None
+
+
+class ProbeRequest(BaseModel):
+    path: str
+    refresh: bool = False
+
+
+class PlanItemRequest(BaseModel):
+    path: str
+    mode: str | None = None
+    tmdb_id: int | None = None
+    media_type: str | None = None
+    season: int | None = None
+    episode: int | None = None
+    title: str | None = None
+    year: int | None = None
+    episode_title: str | None = None
+    websource: str | None = None
+    manual: dict | None = None
+
+
+class ProposeRequest(BaseModel):
+    path: str
+    media: dict | None = None
+    release: dict | None = None
+    mode: str = "inplace"
+    tmdb_id: int | None = None
+    media_type: str = "movie"
+    title: str | None = None
+    year: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    episode_title: str | None = None
+    websource: str | None = None
+    manual: dict | None = None
+
+
+class QueueGroupRequest(BaseModel):
+    items: list[PlanItemRequest] = Field(default_factory=list)
+
+
+class ApplyGroupRequest(BaseModel):
+    items: list[PlanItemRequest] = Field(default_factory=list)
+    target_root: str | None = None
+
+
+class PlanRequest(BaseModel):
+    items: list[PlanItemRequest] = Field(default_factory=list)
+    target_root: str | None = None
+
+
+class ApplyRequest(BaseModel):
+    plan_id: str
+    sources: list[str] | None = None
+    dry_run: bool = True
+    confirm: bool = False
+
+
+class UndoRequest(BaseModel):
+    pass
+
+
+class RematchRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+
+
+class TemplatePreviewRequest(BaseModel):
+    movie_template: str | None = None
+    tv_template: str | None = None
+    movie_folder_template: str | None = None
+    tv_folder_template: str | None = None
+    organize_movie_template: str | None = None
+    organize_tv_template: str | None = None
+    organize_movie_folder_template: str | None = None
+    organize_tv_folder_template: str | None = None
+    organize_season_folder_template: str | None = None
+    organize_categories: bool | None = None
+
+
+# ---------------------------------------------------------------------------
+# application factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(data_dir: str | None = None) -> FastAPI:
+    data_dir = data_dir or _default_data_dir()
+    os.makedirs(data_dir, exist_ok=True)
+    settings = Settings.load(os.path.join(data_dir, "config.json"))
+    db_path = os.path.join(data_dir, "my-rename.db")
+    legacy_db = os.path.join(data_dir, "nanrename.db")
+    if not os.path.exists(db_path) and os.path.exists(legacy_db):
+        shutil.move(legacy_db, db_path)
+    db = Database(db_path)
+    db.init()
+    jobs = JobManager(db, max_workers=5)
+    plans = PlanStore()
+    cd2_monitor = CD2Monitor(
+        settings.data.get("cd2_watch_dirs", []),
+        interval=float(settings.data.get("cd2_watch_seconds", 5)),
+    )
+    web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db.mark_stale_jobs()
+        db.delete_old_data(90)
+        db.delete_expired_cache()
+        log.info(
+            "my-rename %s started: ffprobe=%s mediainfo=%s roots=%s",
+            __version__,
+            ff.ffprobe_version() or "missing",
+            mi.mediainfo_version() or "missing",
+            [r["path"] for r in settings.data["roots"]],
+        )
+        yield
+        await app.state.cd2_monitor.stop()
+        jobs.executor.shutdown(wait=False)
+
+    app = FastAPI(title="my-rename", version=__version__, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.jobs = jobs
+    app.state.plans = plans
+    app.state.cd2_monitor = cd2_monitor
+
+    # ------------------------------------------------------------------
+    # UI cache
+    # ------------------------------------------------------------------
+    @app.middleware("http")
+    async def no_cache_ui(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
+    # ------------------------------------------------------------------
+    # auth
+    # ------------------------------------------------------------------
+    @app.middleware("http")
+    async def basic_auth(request: Request, call_next):
+        path = request.url.path
+        if path in ("/healthz",):
+            return await call_next(request)
+        password = os.environ.get("WEB_PASSWORD", "")
+        if not password:
+            return await call_next(request)
+        username = os.environ.get("WEB_USERNAME", "admin")
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(header[6:].strip()).decode("utf-8")
+                user, _, supplied = decoded.partition(":")
+                if secrets.compare_digest(user, username) and secrets.compare_digest(
+                    supplied, password
+                ):
+                    return await call_next(request)
+            except (ValueError, UnicodeDecodeError):
+                pass
+        return JSONResponse(
+            {"detail": "需要登录"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="my-rename"'},
+        )
+
+    # ------------------------------------------------------------------
+    # error handlers
+    # ------------------------------------------------------------------
+    @app.exception_handler(ProbeError)
+    async def probe_error_handler(request: Request, exc: ProbeError):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(TMDBError)
+    async def tmdb_error_handler(request: Request, exc: TMDBError):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(PlanError)
+    async def plan_error_handler(request: Request, exc: PlanError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(SettingsError)
+    async def settings_error_handler(request: Request, exc: SettingsError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    # ------------------------------------------------------------------
+    # pages / static
+    # ------------------------------------------------------------------
+    if os.path.isdir(web_dir):
+        app.mount("/assets", StaticFiles(directory=web_dir), name="assets")
+
+    @app.get("/")
+    def index():
+        file_path = os.path.join(web_dir, "index.html")
+        if not os.path.exists(file_path):
+            return JSONResponse({"detail": "Web UI 未安装"}, status_code=500)
+        return FileResponse(file_path)
+
+    # ------------------------------------------------------------------
+    # status / health
+    # ------------------------------------------------------------------
+    @app.get("/healthz")
+    def healthz():
+        engines = _engine_status()
+        roots = [_root_status(root, native=bool(settings.data.get("cd2_native", True))) for root in settings.data["roots"]]
+        ok = engines["ffprobe"]["available"] and engines["mediainfo"]["available"]
+        return JSONResponse(
+            {
+                "ok": ok,
+                "version": __version__,
+                "engines": engines,
+                "roots": roots,
+            },
+            status_code=200 if ok else 503,
+        )
+
+    @app.get("/api/status")
+    def api_status():
+        engines = _engine_status()
+        stats = db.stats()
+        return {
+            "version": __version__,
+            "engines": engines,
+            "roots": [_root_status(root, native=bool(settings.data.get("cd2_native", True))) for root in settings.data["roots"]],
+            "settings": {
+                "tmdb_configured": bool(settings.tmdb_token),
+                "tmdb_language": settings.data["tmdb_language"],
+                "rename_folders": bool(settings.data["rename_folders"]),
+                "rename_sidecars": bool(settings.data["rename_sidecars"]),
+                "dry_run_default": bool(settings.data["dry_run_default"]),
+                "deep_hdr": settings.data["deep_hdr"],
+                "audio_prefer_lang": settings.data["audio_prefer_lang"],
+                "scan_prefs": settings.data.get("scan_prefs", {}),
+            },
+            "stats": stats,
+            "recent_jobs": jobs.list(5),
+            "auth_required": bool(os.environ.get("WEB_PASSWORD")),
+            "data_dir": data_dir,
+        }
+
+    @app.post("/api/templates/preview")
+    def templates_preview(payload: TemplatePreviewRequest):
+        names = (
+            "movie_template", "tv_template",
+            "movie_folder_template", "tv_folder_template",
+            "organize_movie_template", "organize_tv_template",
+            "organize_movie_folder_template", "organize_tv_folder_template",
+            "organize_season_folder_template",
+        )
+        templates = {}
+        for name in names:
+            value = getattr(payload, name)
+            templates[name] = str(value if value is not None else settings.data.get(name, ""))
+        return preview_templates(
+            templates,
+            include_tmdb_tag=bool(settings.data.get("include_tmdb_tag")),
+            organize_categories=(
+                payload.organize_categories
+                if payload.organize_categories is not None
+                else bool(settings.data.get("organize_categories", True))
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # settings
+    # ------------------------------------------------------------------
+    @app.get("/api/settings")
+    def get_settings():
+        return settings.public()
+
+    @app.put("/api/settings")
+    def put_settings(payload: dict):
+        settings.update(payload)
+        return {"ok": True, "settings": settings.public()}
+
+    # ------------------------------------------------------------------
+    # local CloudDrive2 helper (no bundled CD2)
+    # ------------------------------------------------------------------
+    @app.get("/api/cd2/status")
+    def cd2_status():
+        return {
+            "url": settings.data.get("cd2_url", ""),
+            "token_set": bool(settings.data.get("cd2_token")),
+            "username": settings.data.get("cd2_username", ""),
+            "password_set": bool(settings.data.get("cd2_password")),
+            "root": "/",
+            "local_root": settings.data.get("cd2_root", "/cloud"),
+            "watch_dirs": settings.data.get("cd2_watch_dirs", []),
+            "watch_seconds": settings.data.get("cd2_watch_seconds", 5),
+            "monitor": app.state.cd2_monitor.status(),
+        }
+
+    @app.post("/api/cd2/test")
+    async def cd2_test(payload: dict | None = None):
+        payload = payload or {}
+        url = str(payload.get("url") or settings.data.get("cd2_url") or "")
+        token = str(payload.get("token") or settings.data.get("cd2_token") or "")
+        username = str(payload.get("username") or settings.data.get("cd2_username") or "")
+        password = str(payload.get("password") or settings.data.get("cd2_password") or "")
+        try:
+            return await test_cd2(url, token, username, password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _cd2_local_path(raw: str) -> str:
+        raw_root = os.path.abspath(settings.data.get("cd2_root") or "/cloud")
+        root = os.path.realpath(raw_root)
+        value = (raw or raw_root).strip() or raw_root
+        value_abs = os.path.abspath(value)
+        inside_raw = value_abs == raw_root or value_abs.startswith(raw_root.rstrip("/") + "/")
+        inside_real = value_abs == root or value_abs.startswith(root.rstrip("/") + "/")
+        if inside_raw or inside_real:
+            candidate = os.path.realpath(value_abs)
+        else:
+            candidate = os.path.realpath(os.path.join(root, value.lstrip("/")))
+        try:
+            if os.path.commonpath([root, candidate]) != root:
+                raise ValueError("目录不在 CD2 根目录内")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return candidate
+
+    @app.get("/api/cd2/browse")
+    async def cd2_browse(path: str = Query("/"), files: bool = Query(False), refresh: bool = Query(False)):
+        virtual = "/" + str(path or "/").strip("/")
+        if refresh:
+            await asyncio.to_thread(
+                force_expire_dir_cache,
+                settings.data.get("cd2_url") or "",
+                virtual,
+                username=settings.data.get("cd2_username", ""),
+                password=settings.data.get("cd2_password", ""),
+                token=settings.data.get("cd2_token", ""),
+            )
+        try:
+            items = await asyncio.to_thread(
+                list_subfiles,
+                settings.data.get("cd2_url") or "",
+                virtual,
+                username=settings.data.get("cd2_username", ""),
+                password=settings.data.get("cd2_password", ""),
+                token=settings.data.get("cd2_token", ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        video_exts = {str(ext).lower() for ext in settings.data.get("extensions", [])}
+        result = []
+        for item in items:
+            if not item["is_dir"]:
+                if not files:
+                    continue
+                if os.path.splitext(item["name"])[1].lower() not in video_exts:
+                    continue
+            result.append({
+                "name": item["name"],
+                "path": item["path"],
+                "is_dir": item["is_dir"],
+                "size": item.get("size", 0),
+            })
+        result.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
+        return {
+            "root": "/",
+            "path": virtual,
+            "parent": "" if virtual == "/" else (posixpath.dirname(virtual.rstrip("/")) or "/"),
+            "items": result,
+        }
+
+    @app.post("/api/cd2/start")
+    async def cd2_start():
+        # The simplified CD2 assistant always watches from the configured root.
+        dirs = [settings.data.get("cd2_root") or "/cloud"]
+        missing = [directory for directory in dirs if not os.path.isdir(directory)]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"CD2 本地目录不存在：{missing[0]}；请检查 compose 的 /cloud 挂载",
+            )
+        await app.state.cd2_monitor.stop()
+        monitor = CD2Monitor(
+            dirs,
+            interval=float(settings.data.get("cd2_watch_seconds", 5)),
+        )
+        app.state.cd2_monitor = monitor
+        await monitor.start()
+        return {"ok": True, "monitor": monitor.status()}
+
+    @app.post("/api/cd2/stop")
+    async def cd2_stop():
+        await app.state.cd2_monitor.stop()
+        return {"ok": True, "monitor": app.state.cd2_monitor.status()}
+
+    @app.get("/api/cd2/events")
+    def cd2_events(limit: int = Query(100, ge=1, le=500)):
+        return {
+            "events": app.state.cd2_monitor.recent(limit),
+            "monitor": app.state.cd2_monitor.status(),
+        }
+
+    @app.post("/api/cache/clear")
+    def clear_cache():
+        db.clear_all_caches()
+        return {"ok": True, "probe_cache": 0}
+
+    @app.get("/api/tmdb/image")
+    def tmdb_image(
+        path: str = Query(..., min_length=2),
+        size: str = Query("w200"),
+    ):
+        if not path.startswith("/") or ".." in path:
+            raise HTTPException(status_code=400, detail="图片路径不合法")
+        if size not in ("w45", "w92", "w154", "w185", "w200"):
+            raise HTTPException(status_code=400, detail="图片尺寸不合法")
+        url = f"https://image.tmdb.org/t/p/{size}{path}"
+        try:
+            with httpx.Client(
+                timeout=20,
+                follow_redirects=True,
+                proxy=str(settings.data.get("proxy_url") or "") or None,
+                trust_env=not bool(settings.data.get("proxy_url")),
+            ) as client:
+                response = client.get(url)
+                if response.status_code != 200:
+                    raise HTTPException(status_code=502, detail=f"TMDB 图片返回 {response.status_code}")
+                return Response(
+                    content=response.content,
+                    media_type=response.headers.get("content-type", "image/jpeg"),
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"TMDB 图片获取失败：{exc}") from exc
+
+    @app.get("/api/tmdb/languages")
+    def tmdb_languages():
+        fallback = [
+            {"code": "zh-CN", "name": "简体中文", "english_name": "Chinese (Simplified)"},
+            {"code": "zh-SG", "name": "新加坡中文", "english_name": "Chinese (Singapore)"},
+            {"code": "zh-TW", "name": "繁体中文", "english_name": "Chinese (Traditional)"},
+            {"code": "en-US", "name": "English", "english_name": "English"},
+            {"code": "ja-JP", "name": "日本語", "english_name": "Japanese"},
+            {"code": "ko-KR", "name": "한국어", "english_name": "Korean"},
+        ]
+        if not settings.tmdb_token:
+            return fallback
+        client = _make_tmdb(settings, db)
+        try:
+            return client.languages()
+        except TMDBError:
+            return fallback
+        finally:
+            client.close()
+
+    @app.post("/api/settings/test-tmdb")
+    def test_tmdb(payload: dict | None = None):
+        body = payload or {}
+        token = body.get("token") or settings.tmdb_token
+        if not token:
+            raise HTTPException(status_code=400, detail="未配置 TMDB Token")
+        proxy = str(body.get("proxy_url", settings.data.get("proxy_url") or "")).strip()
+        if proxy and not proxy.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="代理地址必须以 http:// 或 https:// 开头")
+        client = TMDBClient(
+            token,
+            language=settings.data["tmdb_language"],
+            fallback_language=settings.data["tmdb_fallback_language"],
+            db=db,
+            proxy=proxy,
+        )
+        try:
+            return client.test()
+        finally:
+            client.close()
+
+    # ------------------------------------------------------------------
+    # scanning
+    # ------------------------------------------------------------------
+    def _resolve_root(value: str) -> tuple[str, dict]:
+        value = (value or "").strip()
+        for root in settings.data["roots"]:
+            if value == root.get("name"):
+                return root["path"], root
+        path = os.path.abspath(value)
+        root = settings.find_root(path)
+        if root is None:
+            raise HTTPException(status_code=400, detail="路径不在媒体库列表内；请先在扫描整理添加目录")
+        return path, root
+
+    @app.post("/api/scan")
+    def start_scan(payload: ScanRequest):
+        root_path, _root = _resolve_root(payload.root)
+        native = bool(settings.data.get("cd2_native", True)) or not os.path.isdir(root_path)
+        mode_value = "organize" if payload.mode == "organize" else "inplace"
+        scan_prefs = settings.data.setdefault("scan_prefs", {})
+        scan_prefs[root_path] = {
+            "mode": mode_value,
+            "target_root": payload.target_root if mode_value == "organize" else None,
+            "auto": bool(payload.auto_organize),
+        }
+        settings.save()
+
+        # Snapshot the settings so editing templates mid-scan cannot produce a
+        # plan with two different naming conventions.
+        snapshot = Settings(settings.path, copy.deepcopy(settings.data), apply_env=False)
+
+        partial: list[dict] = []
+        auto_states: dict[str, dict] = {}
+        item_states: dict[str, str] = {}
+        job_holder: dict = {}
+        manual_queue: list = []
+
+        def on_discovered(count):
+            job = job_holder.get("job")
+            if job is not None:
+                job.discovered = count
+
+        def on_item(item):
+            partial.append(item.to_dict())
+            item_states[item.path] = "recognized"
+            auto_states[posixpath.dirname(item.path)] = {"status": "recognized", "total": 0}
+
+        def on_stage(path, stage):
+            job = job_holder.get("job")
+            if job is not None:
+                job.scan_stage = stage
+
+        def on_probe_backoff(streak, delay):
+            job = job_holder.get("job")
+            if job is not None:
+                job.message = f"连续探测异常 {streak} 次，冷却 {int(delay)} 秒"
+                job.alert = f"检测到连续探测异常，已冷却 {int(delay)} 秒（第 {streak} 次）"
+
+        def on_probe_halt(streak):
+            job = job_holder.get("job")
+            if job is not None:
+                job.paused = True
+                job.pause_event.clear()
+                job.message = "连续探测异常，任务已自动暂停"
+                job.alert = f"连续 {streak} 次探测异常，任务已自动暂停；请检查 115/CD2 后点“继续”"
+
+        def on_probe_recovered():
+            job = job_holder.get("job")
+            if job is not None:
+                job.alert = ""
+                job.message = "探测已恢复"
+
+        def run(progress, cancel_event):
+            runner = _make_probe(snapshot, db)
+            tmdb = _make_tmdb(snapshot, db)
+            processed_paths: set[str] = set()
+            auto_stats = {"groups": 0, "ok": 0, "skipped": 0, "failed": 0, "renamed": 0, "cleaned": 0}
+            stats_lock = threading.RLock()
+            queue_lock = threading.RLock()
+            scan_finished = threading.Event()
+            queue_worker = None
+
+            def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock):
+                job = job_holder.get("job")
+                if job is not None:
+                    job.scan_stage = "organizing"
+                with stats_lock:
+                    auto_states[group_key] = {"status": "organizing", "total": total}
+                    for request in requests:
+                        item_states[request["path"]] = "organizing"
+                plan_data = (
+                    build_plan_cd2(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
+                    if native else
+                    build_plan(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
+                )
+                summary = plan_data.get("summary", {})
+                if int(summary.get("files", 0)) < total:
+                    with stats_lock:
+                        auto_stats["skipped"] += 1
+                        auto_states[group_key] = {"status": "incomplete", "total": total}
+                        for request in requests:
+                            item_states[request["path"]] = "incomplete"
+                    return
+                ok_ops = [op for op in plan_data.get("ops", []) if op.get("status") == "ok"]
+                if not ok_ops:
+                    with stats_lock:
+                        if int(summary.get("conflict", 0)) > 0:
+                            auto_stats["failed"] += 1
+                            auto_states[group_key] = {"status": "error", "total": total}
+                            for request in requests:
+                                item_states[request["path"]] = "error"
+                        elif int(summary.get("same", 0)) >= total:
+                            auto_stats["ok"] += 1
+                            auto_states[group_key] = {"status": "done", "total": total}
+                            for request in requests:
+                                item_states[request["path"]] = "done"
+                        else:
+                            auto_stats["skipped"] += 1
+                            auto_states[group_key] = {"status": "skipped", "total": total}
+                            for request in requests:
+                                item_states[request["path"]] = "skipped"
+                    return
+                try:
+                    result = apply_plan(
+                        plan_data, db, sources=[op["source"] for op in ok_ops],
+                        dry_run=False, confirm=True, settings=snapshot,
+                    )
+                except Exception:
+                    with stats_lock:
+                        auto_stats["failed"] += 1
+                        auto_states[group_key] = {"status": "error", "total": total}
+                        for request in requests:
+                            item_states[request["path"]] = "error"
+                    log.exception("auto group apply failed")
+                    return
+                with stats_lock:
+                    auto_stats["ok"] += 1
+                    auto_stats["renamed"] += int(result.get("summary", {}).get("renamed", 0))
+                    auto_stats["cleaned"] += len(result.get("cleaned_dirs") or [])
+                    auto_states[group_key] = {"status": "done", "total": total}
+                    for request in requests:
+                        item_states[request["path"]] = "done"
+                    for entry in result.get("results") or []:
+                        if entry.get("result") == "renamed":
+                            processed_paths.add(entry.get("source"))
+
+            def on_item_inner(item):
+                on_item(item)
+
+            def run_queue_worker():
+                worker_runner = _make_probe(snapshot, db)
+                worker_tmdb = _make_tmdb(snapshot, db)
+                try:
+                    while True:
+                        entry = None
+                        with queue_lock:
+                            if manual_queue:
+                                entry = manual_queue.pop(0)
+                        if entry is not None:
+                            process_requests(
+                                entry["items"], len(entry["items"]), entry["key"],
+                                worker_runner, worker_tmdb, stats_lock,
+                            )
+                            continue
+                        if cancel_event.is_set():
+                            break
+                        if scan_finished.is_set():
+                            with queue_lock:
+                                if manual_queue:
+                                    continue
+                            break
+                        time.sleep(0.4)
+                finally:
+                    worker_tmdb.close()
+
+            def on_group_done(group_items):
+                group_key = posixpath.dirname(group_items[0].path)
+                if not payload.auto_organize:
+                    auto_states[group_key] = {"status": "recognized", "total": len(group_items)}
+                    return
+                auto_stats["groups"] += 1
+                if any(item.error and item.media is None for item in group_items):
+                    auto_stats["failed"] += 1
+                    auto_states[group_key] = {"status": "probe_error", "total": len(group_items)}
+                    for item in group_items:
+                        item_states[item.path] = "probe_error"
+                    return
+                if any(item.match is None for item in group_items):
+                    auto_stats["skipped"] += 1
+                    auto_states[group_key] = {"status": "review", "total": len(group_items)}
+                    for item in group_items:
+                        item_states[item.path] = "review"
+                    return
+                requests = []
+                for item in group_items:
+                    match = item.match
+                    requests.append({
+                        "path": item.path,
+                        "mode": mode,
+                        "tmdb_id": match.tmdb_id,
+                        "media_type": match.media_type,
+                        "season": item.release.season if item.release else None,
+                        "episode": item.release.episode if item.release else None,
+                    })
+                process_requests(requests, len(group_items), group_key, runner, tmdb, stats_lock)
+
+            try:
+                mode = "organize" if payload.mode == "organize" else "inplace"
+                if payload.auto_organize:
+                    queue_worker = threading.Thread(target=run_queue_worker, name=f"queue-{payload.root}", daemon=True)
+                    queue_worker.start()
+                if native:
+                    result = scan_cd2(
+                        root_path, snapshot, runner, tmdb,
+                        progress=progress, cancel_event=cancel_event,
+                        fast=payload.fast, mode=mode, on_item=on_item_inner,
+                        on_group_done=on_group_done, target_root=payload.target_root,
+                        on_discovered=on_discovered,
+                        live_settings=settings,
+                        pause_event=(job_holder.get("job").pause_event if job_holder.get("job") else None),
+                        on_probe_backoff=on_probe_backoff,
+                        on_probe_halt=on_probe_halt,
+                        on_probe_recovered=on_probe_recovered,
+                        on_stage=on_stage,
+                    )
+                else:
+                    result = scan_root(
+                        root_path, snapshot, runner, tmdb,
+                        progress=progress, cancel_event=cancel_event,
+                        fast=payload.fast, mode=mode, on_item=on_item_inner,
+                        on_group_done=on_group_done, target_root=payload.target_root,
+                        on_discovered=on_discovered,
+                        live_settings=settings,
+                        pause_event=(job_holder.get("job").pause_event if job_holder.get("job") else None),
+                        on_probe_backoff=on_probe_backoff,
+                        on_probe_halt=on_probe_halt,
+                        on_probe_recovered=on_probe_recovered,
+                    )
+                if payload.auto_organize:
+                    scan_finished.set()
+                    if queue_worker is not None:
+                        queue_worker.join()
+                    result["items"] = [item for item in result.get("items", []) if item.get("path") not in processed_paths]
+                    result["auto"] = auto_stats
+                    result["auto_states"] = auto_states
+                    result["item_states"] = item_states
+                return result
+            finally:
+                scan_finished.set()
+                if queue_worker is not None:
+                    queue_worker.join(timeout=300)
+                job = job_holder.get("job")
+                if job is not None:
+                    job.scan_stage = ""
+                tmdb.close()
+
+        job = jobs.submit("scan", run)
+        job_holder["job"] = job
+        job.meta = {
+            "root": root_path, "root_name": _root.get("name") or root_path,
+            "mode": "organize" if payload.mode == "organize" else "inplace",
+            "auto": payload.auto_organize, "target_root": payload.target_root,
+        }
+        job.partial = partial
+        db.set_job_meta(job.id, job.meta)
+        job.auto_states = auto_states
+        job.item_states = item_states
+        job.manual_queue = manual_queue
+        return {"job_id": job.id, "root": root_path}
+
+    @app.get("/api/jobs")
+    def list_jobs(limit: int = Query(20, ge=1, le=100)):
+        return jobs.list(limit)
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str):
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return job
+
+    @app.get("/api/jobs/{job_id}/partial")
+    def get_job_partial(job_id: str, since: int = Query(0, ge=0)):
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        with jobs.lock:
+            live = jobs.jobs.get(job_id)
+            auto_states = dict(live.auto_states) if live else {}
+            item_states = dict(live.item_states) if live else {}
+        all_items = jobs.partial(job_id) or []
+        return {
+            "id": job_id, "status": job["status"],
+            "items": all_items[since:since + 500],
+            "total": len(all_items),
+            "auto_states": auto_states,
+            "item_states": item_states,
+            "scan_stage": live.scan_stage if live else "",
+        }
+
+    @app.post("/api/jobs/{job_id}/queue")
+    def queue_group(job_id: str, payload: QueueGroupRequest):
+        if not payload.items:
+            raise HTTPException(status_code=400, detail="没有可加入队列的文件")
+        with jobs.lock:
+            live = jobs.jobs.get(job_id)
+            if live is None or live.status not in ("queued", "running"):
+                raise HTTPException(status_code=409, detail="扫描任务已结束，无法加入整理队列")
+            if not (live.meta or {}).get("auto"):
+                raise HTTPException(status_code=409, detail="仅扫描任务不能加入整理队列")
+            if len(live.manual_queue) >= 50:
+                raise HTTPException(status_code=409, detail="待整理队列已满")
+            group_key = posixpath.dirname(payload.items[0].path)
+            if (live.auto_states.get(group_key) or {}).get("status") in ("queued", "organizing", "done"):
+                raise HTTPException(status_code=409, detail="该分组已在整理队列或已整理")
+            live.manual_queue.append({
+                "key": group_key,
+                "items": [item.model_dump() for item in payload.items],
+            })
+            live.auto_states[group_key] = {"status": "queued", "total": len(payload.items)}
+            for item in payload.items:
+                live.item_states[item.path] = "queued"
+        return {"ok": True, "queued": True, "group": group_key}
+
+    @app.post("/api/groups/apply")
+    def apply_group(payload: ApplyGroupRequest):
+        if not payload.items:
+            raise HTTPException(status_code=400, detail="没有可整理的文件")
+        runner = _make_probe(settings, db)
+        tmdb = _make_tmdb(settings, db)
+        requests = [item.model_dump() for item in payload.items]
+        native = any(not os.path.isfile(item["path"]) for item in requests)
+        try:
+            plan_data = (
+                build_plan_cd2(requests, settings, db, runner, tmdb, target_root=payload.target_root)
+                if native else
+                build_plan(requests, settings, db, runner, tmdb, target_root=payload.target_root)
+            )
+        finally:
+            tmdb.close()
+        summary = plan_data.get("summary", {})
+        if int(summary.get("files", 0)) < len(requests):
+            return {"ok": False, "reason": "incomplete", "warnings": plan_data.get("warnings", [])}
+        ok_ops = [op for op in plan_data.get("ops", []) if op.get("status") == "ok"]
+        if not ok_ops:
+            return {"ok": False, "reason": "conflict" if summary.get("conflict") else "skipped", "warnings": plan_data.get("warnings", [])}
+        result = apply_plan(
+            plan_data, db, sources=[op["source"] for op in ok_ops],
+            dry_run=False, confirm=True, settings=settings,
+        )
+        return {"ok": True, "result": result}
+
+    @app.get("/api/jobs/{job_id}/result")
+    def get_job_result(job_id: str):
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if job["status"] in ("queued", "running"):
+            raise HTTPException(status_code=409, detail="任务尚未完成")
+        return {**job, "result": jobs.result(job_id)}
+
+    @app.post("/api/jobs/{job_id}/pause")
+    def pause_job(job_id: str):
+        if not jobs.pause(job_id, True):
+            raise HTTPException(status_code=409, detail="任务无法暂停")
+        return {"ok": True, "paused": True}
+
+    @app.post("/api/jobs/{job_id}/resume")
+    def resume_job(job_id: str):
+        if not jobs.pause(job_id, False):
+            raise HTTPException(status_code=409, detail="任务无法继续")
+        return {"ok": True, "paused": False}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        if not jobs.cancel(job_id):
+            raise HTTPException(status_code=409, detail="任务无法取消")
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # probe / tmdb
+    # ------------------------------------------------------------------
+    @app.post("/api/probe")
+    def probe(payload: ProbeRequest):
+        path = os.path.abspath(payload.path)
+        if not (settings.is_under_root(path) or settings.is_under_cd2_root(path)):
+            raise HTTPException(status_code=400, detail="路径不在媒体库列表内；请先在扫描整理添加目录")
+        runner = _make_probe(settings, db)
+        if os.path.isfile(path):
+            media = runner.probe(path, refresh=payload.refresh)
+        else:
+            info = find_file(
+                settings.data.get("cd2_url") or "", path,
+                username=settings.data.get("cd2_username", ""),
+                password=settings.data.get("cd2_password", ""),
+                token=settings.data.get("cd2_token", ""),
+            )
+            if not info or info["is_dir"]:
+                raise HTTPException(status_code=404, detail="CD2 文件不存在")
+            url = download_url(
+                settings.data.get("cd2_url") or "", path,
+                username=settings.data.get("cd2_username", ""),
+                password=settings.data.get("cd2_password", ""),
+                token=settings.data.get("cd2_token", ""),
+            )
+            media = runner.probe_remote(
+                path, url, size=info["size"], mtime=info["mtime"],
+                refresh=payload.refresh,
+            )
+        return {
+            "path": path,
+            "release": parse_release_name(os.path.basename(path)).to_dict(),
+            "media": media,
+        }
+
+    @app.post("/api/rematch")
+    def rematch(payload: RematchRequest):
+        if not payload.paths:
+            raise HTTPException(status_code=400, detail="没有需要重新识别的文件")
+        if len(payload.paths) > 200:
+            raise HTTPException(status_code=400, detail="单次最多重新识别 200 个文件")
+        if not settings.tmdb_token:
+            raise HTTPException(status_code=400, detail="未配置 TMDB Token")
+        client = _make_tmdb(settings, db)
+        results = []
+        try:
+            for raw_path in payload.paths:
+                path = os.path.abspath(str(raw_path))
+                parsed = parse_release_name(os.path.basename(path))
+                if not parsed.title:
+                    results.append({
+                        "path": path, "match": None, "candidates": [],
+                        "match_error": "文件名无法解析出可搜索标题",
+                    })
+                    continue
+                try:
+                    match, candidates = client.match(
+                        parsed, threshold=float(settings.data["tmdb_threshold"])
+                    )
+                    if match is not None:
+                        match = client.enrich(
+                            match, season=parsed.season, episode=parsed.episode
+                        )
+                        error = ""
+                    else:
+                        error = (
+                            "TMDB 有候选但置信度不足"
+                            if candidates else "TMDB 没有找到匹配"
+                        )
+                    results.append({
+                        "path": path,
+                        "match": match.to_dict() if match else None,
+                        "candidates": [item.to_dict() for item in candidates[:6]],
+                        "match_error": error,
+                    })
+                except TMDBError as exc:
+                    results.append({
+                        "path": path, "match": None, "candidates": [],
+                        "match_error": f"TMDB 请求失败：{exc}",
+                    })
+        finally:
+            client.close()
+        return {"results": results, "count": len(results)}
+
+    @app.get("/api/tmdb/lookup")
+    def tmdb_lookup(tmdb_id: int = Query(..., ge=1), media_type: str = Query("movie")):
+        client = _make_tmdb(settings, db)
+        try:
+            match = client.lookup(tmdb_id, "tv" if media_type == "tv" else "movie")
+            if match is None:
+                raise HTTPException(status_code=404, detail="TMDB ID 不存在或没有标题")
+            return match.to_dict()
+        except TMDBError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            client.close()
+
+    @app.get("/api/tmdb/search")
+    def tmdb_search(
+        q: str = Query(..., min_length=1),
+        type: str = Query("movie"),
+        year: int | None = None,
+    ):
+        client = _make_tmdb(settings, db)
+        try:
+            matches = client.search_matches(q, "tv" if type == "tv" else "movie", year)
+            return [{"tmdb_id": m.tmdb_id, **m.to_dict()} for m in matches[:10]]
+        finally:
+            client.close()
+
+    # ------------------------------------------------------------------
+    # rename plans
+    # ------------------------------------------------------------------
+    @app.post("/api/propose")
+    def propose(payload: ProposeRequest):
+        from .naming import build_context, missing_required_fields, render_template, sanitize_component
+        match = {
+            "tmdb_id": payload.tmdb_id,
+            "media_type": payload.media_type,
+            "title": payload.title or "",
+            "year": payload.year,
+            "episode_title": payload.episode_title or "",
+        }
+        overrides = {
+            "title": payload.title,
+            "year": payload.year,
+            "season": payload.season,
+            "episode": payload.episode,
+            "episode_title": payload.episode_title,
+            "tmdb_id": payload.tmdb_id,
+            "media_type": payload.media_type,
+            "websource": payload.websource,
+        }
+        overrides = {k: v for k, v in overrides.items() if v not in (None, "")}
+        overrides.update({k: v for k, v in (payload.manual or {}).items() if v not in (None, "")})
+        context = build_context(
+            payload.release or {}, payload.media or {}, match,
+            include_tmdb_tag=bool(settings.data.get("include_tmdb_tag")),
+            overrides=overrides, media_type=payload.media_type,
+            allow_release_tags=bool(settings.data.get("allow_release_tags")),
+        )
+        missing = missing_required_fields(context, payload.media_type)
+        template = settings.template_for(payload.media_type, "file", mode=payload.mode)
+        try:
+            rendered = render_template(template, context)
+            name = sanitize_component(rendered, 220) + os.path.splitext(payload.path)[1]
+        except Exception as exc:
+            return {"proposed": "", "missing": missing, "error": str(exc)}
+        return {"proposed": name, "missing": missing, "error": ""}
+
+    @app.post("/api/plan")
+    def plan(payload: PlanRequest):
+        if not payload.items:
+            raise HTTPException(status_code=400, detail="没有选择任何文件")
+        if len(payload.items) > 500:
+            raise HTTPException(status_code=400, detail="单次最多规划 500 个文件")
+        runner = _make_probe(settings, db)
+        tmdb = _make_tmdb(settings, db)
+        requests = [item.model_dump() for item in payload.items]
+        native = any(not os.path.isfile(item["path"]) for item in requests)
+        try:
+            plan_data = (
+                build_plan_cd2(requests, settings, db, runner, tmdb, target_root=payload.target_root)
+                if native else build_plan(requests, settings, db, runner, tmdb, target_root=payload.target_root)
+            )
+        finally:
+            tmdb.close()
+        plans.put(plan_data)
+        return plan_data
+
+    @app.post("/api/apply")
+    def apply(payload: ApplyRequest):
+        plan_data = plans.get(payload.plan_id)
+        if plan_data is None:
+            raise HTTPException(status_code=404, detail="改名计划已过期，请重新生成")
+        if not payload.dry_run and not payload.confirm:
+            raise HTTPException(status_code=400, detail="实际执行需要确认")
+        return apply_plan(
+            plan_data, db,
+            sources=payload.sources,
+            dry_run=payload.dry_run,
+            confirm=payload.confirm,
+            settings=settings,
+        )
+
+    # ------------------------------------------------------------------
+    # history
+    # ------------------------------------------------------------------
+    @app.get("/api/history")
+    def history(limit: int = Query(30, ge=1, le=100)):
+        return db.list_batches(limit)
+
+    @app.get("/api/history/{batch_id}")
+    def history_detail(batch_id: str):
+        batch = db.get_batch(batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        return batch
+
+    @app.post("/api/history/{batch_id}/undo")
+    def history_undo(batch_id: str):
+        return undo_batch(batch_id, db, settings)
+
+    return app
+
+
+app = create_app()

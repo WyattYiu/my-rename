@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+.env
+.DS_Store
+.ruff_cache/
+
+# 本地界面截图（可能包含个人媒体库路径）
+docs/

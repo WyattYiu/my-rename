@@ -1,0 +1,1077 @@
+"""Build and execute safe, in-place rename plans."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+import posixpath
+from collections import OrderedDict
+
+from .config import Settings
+from .db import Database
+from .models import TMDBMatch
+from .naming import (
+    missing_required_fields,
+    build_context,
+    parse_release_name,
+    render_template,
+    sanitize_component,
+)
+from .probe import ProbeError, ProbeRunner
+from .tmdb import TMDBClient, TMDBError
+from .cd2_grpc import create_folder, delete_file, download_url, find_file, list_subfiles, move_file, rename_file
+from .websource import best_web_source
+
+log = logging.getLogger(__name__)
+
+# Subtitles are intentionally not renamed; the project focuses on video/audio
+# metadata and avoiding unnecessary writes to 115.
+SIDECAR_EXTENSIONS = {
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp",
+}
+
+_APPLY_LOCK = threading.Lock()
+
+
+class PlanError(ValueError):
+    pass
+
+
+class PlanStore:
+    def __init__(self, max_plans: int = 20, ttl: float = 7200) -> None:
+        self._plans: OrderedDict[str, dict] = OrderedDict()
+        self._lock = threading.RLock()
+        self.max_plans = max_plans
+        self.ttl = ttl
+
+    def put(self, plan: dict) -> None:
+        with self._lock:
+            self._plans[plan["id"]] = plan
+            self._plans.move_to_end(plan["id"])
+            while len(self._plans) > self.max_plans:
+                self._plans.popitem(last=False)
+
+    def get(self, plan_id: str) -> dict | None:
+        with self._lock:
+            plan = self._plans.get(plan_id)
+            if plan is None:
+                return None
+            if time.time() - plan.get("created_at", 0) > self.ttl:
+                self._plans.pop(plan_id, None)
+                return None
+            return plan
+
+
+# ---------------------------------------------------------------------------
+# path helpers
+# ---------------------------------------------------------------------------
+
+
+def _parent(path: str) -> str:
+    return os.path.dirname(os.path.abspath(path))
+
+
+def _sibling_conflict(source: str, target: str) -> bool:
+    """True if target exists and is not just a case-only rename of source."""
+    source_abs = os.path.abspath(source)
+    target_abs = os.path.abspath(target)
+    if source_abs == target_abs:
+        return False
+    if os.path.lexists(target_abs):
+        if os.path.normcase(source_abs) == os.path.normcase(target_abs):
+            return False
+        return True
+    parent = _parent(target_abs)
+    try:
+        entries = {entry.name.casefold(): entry.name for entry in os.scandir(parent)}
+    except OSError:
+        return True
+    target_name = os.path.basename(target_abs)
+    existing = entries.get(target_name.casefold())
+    if existing is not None and existing != os.path.basename(source_abs):
+        return True
+    return False
+
+
+def _classify(
+    source: str, target: str, kind: str, *, allow_missing_parent: bool = False
+) -> tuple[str, str]:
+    if not os.path.lexists(source):
+        return "missing", "源文件不存在"
+    if os.path.islink(source):
+        return "unsafe", "源文件是符号链接，已跳过"
+    if os.path.abspath(source) == os.path.abspath(target):
+        return "same", "名称已经符合模板"
+    parent = _parent(target)
+    if not os.path.isdir(parent):
+        if not allow_missing_parent:
+            return "unsafe", "目标目录不存在"
+        ancestor = parent
+        while ancestor and not os.path.exists(ancestor):
+            ancestor = _parent(ancestor)
+        if not ancestor or not os.path.isdir(ancestor) or not os.access(ancestor, os.W_OK):
+            return "unsafe", "目标目录不可创建"
+    elif _sibling_conflict(source, target):
+        return "conflict", "目标名称已存在"
+    if len(os.path.basename(target).encode("utf-8")) > 240:
+        return "unsafe", "目标文件名过长"
+    if len(target.encode("utf-8")) > 4000:
+        return "unsafe", "目标完整路径过长"
+    return "ok", ""
+
+
+def _video_exts(settings: Settings) -> set[str]:
+    return {str(ext).lower() for ext in settings.data["extensions"]}
+
+
+def _count_videos(folder: str, settings: Settings) -> int:
+    extensions = _video_exts(settings)
+    count = 0
+    try:
+        for entry in os.scandir(folder):
+            if entry.is_file(follow_symlinks=False) and os.path.splitext(entry.name)[1].lower() in extensions:
+                count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _sidecar_ops(
+    source: str, target: str, settings: Settings, owner: str,
+    *, allow_missing_parent: bool = False,
+) -> list[dict]:
+    if not settings.data["rename_sidecars"]:
+        return []
+    folder = _parent(source)
+    target_folder = _parent(target)
+    old_stem = os.path.splitext(os.path.basename(source))[0]
+    new_stem = os.path.splitext(os.path.basename(target))[0]
+    ops: list[dict] = []
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name.casefold())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        name = entry.name
+        if name == os.path.basename(source):
+            continue
+        _, ext = os.path.splitext(name)
+        if ext.lower() not in SIDECAR_EXTENSIONS:
+            continue
+        if name == old_stem + ext:
+            suffix = ext
+        elif name.startswith(old_stem + "."):
+            suffix = name[len(old_stem):]
+        else:
+            continue
+        new_name = new_stem + suffix
+        if new_name == name:
+            continue
+        target_sidecar = os.path.join(target_folder, new_name)
+        status, reason = _classify(
+            entry.path, target_sidecar, "sidecar",
+            allow_missing_parent=allow_missing_parent,
+        )
+        ops.append(
+            {
+                "kind": "sidecar",
+                "source": entry.path,
+                "target": target_sidecar,
+                "status": status,
+                "reason": reason,
+                "size": entry.stat(follow_symlinks=False).st_size,
+                "owner": owner,
+            }
+        )
+    return ops
+
+
+def _folder_op(
+    source: str,
+    settings: Settings,
+    context: dict,
+    media_type: str,
+    owner: str,
+    root_path: str,
+) -> dict | None:
+    if not settings.data["rename_folders"] or media_type != "movie":
+        return None
+    parent = _parent(source)
+    if os.path.realpath(parent) == os.path.realpath(root_path):
+        return None
+    base = os.path.basename(parent)
+    if re.match(r"(?i)^(season|s)\s*\d", base):
+        return None
+    if _count_videos(parent, settings) != 1:
+        return None
+    template = settings.template_for(media_type, "folder")
+    rendered = render_template(template, context)
+    new_name = sanitize_component(rendered, 200)
+    target = os.path.join(_parent(parent), new_name)
+    status, reason = _classify(parent, target, "folder")
+    if status == "same":
+        return None
+    return {
+        "kind": "folder",
+        "source": parent,
+        "target": target,
+        "status": status,
+        "reason": reason,
+        "size": 0,
+        "owner": owner,
+    }
+
+
+def _render_path_parts(template: str, context: dict) -> list[str]:
+    rendered = render_template(template, context).strip()
+    if not rendered:
+        return []
+    parts = []
+    for piece in rendered.replace("\\", "/").split("/"):
+        piece = piece.strip()
+        if not piece:
+            continue
+        piece = sanitize_component(piece, 200)
+        if piece in ("", ".", ".."):
+            continue
+        parts.append(piece)
+    return parts
+
+
+def _category_parts(context: dict, media_type: str) -> list[str]:
+    """Return the requested first/second-level organize categories."""
+    genre_text = " ".join(str(item) for item in (context.get("genres") or [])).casefold()
+    animation = "动画" in genre_text or "animation" in genre_text or "anime" in genre_text
+    countries = [
+        str(item).upper()
+        for item in (
+            (context.get("origin_country") or [])
+            + (context.get("production_countries") or [])
+        )
+        if item
+    ]
+    language = str(context.get("original_language") or "").lower()
+    if not countries:
+        countries = [{"zh": "CN", "ko": "KR", "ja": "JP", "en": "US", "th": "TH"}.get(language, "")]
+
+    def has(*codes: str) -> bool:
+        return any(code in countries for code in codes)
+
+    if media_type == "tv":
+        top = "剧集"
+        if animation:
+            sub = "动画剧"
+        elif has("KR"):
+            sub = "韩剧"
+        elif has("JP"):
+            sub = "日剧"
+        elif has("HK", "TW"):
+            sub = "港台剧"
+        elif has("CN"):
+            sub = "国产剧"
+        elif has("US", "GB", "CA", "AU", "NZ"):
+            sub = "美剧"
+        elif has("TH"):
+            sub = "泰剧"
+        else:
+            sub = "其他剧"
+    else:
+        top = "电影"
+        if animation:
+            sub = "动画电影"
+        elif has("KR"):
+            sub = "韩国电影"
+        elif has("JP"):
+            sub = "日本电影"
+        elif has("HK", "TW"):
+            sub = "港台电影"
+        elif has("CN"):
+            sub = "国产电影"
+        elif has("US", "GB", "CA", "AU", "NZ"):
+            sub = "欧美电影"
+        elif has("IN"):
+            sub = "印度电影"
+        elif has("TH"):
+            sub = "泰国电影"
+        else:
+            sub = "其他电影"
+    return [top, sub]
+
+
+def _organize_target_dir(
+    root_path: str,
+    settings: Settings,
+    context: dict,
+    media_type: str,
+    target_root: str | None = None,
+) -> tuple[str, list[str], str]:
+    root_path = os.path.realpath(target_root or root_path)
+    parts: list[str] = []
+    if bool(settings.data.get("organize_categories", True)):
+        parts.extend(_category_parts(context, media_type))
+    parts.extend(_render_path_parts(
+        settings.template_for(media_type, "folder", mode="organize"), context
+    ))
+    if media_type == "tv":
+        parts.extend(_render_path_parts(
+            settings.template_for(media_type, "season", mode="organize"), context
+        ))
+    target_dir = os.path.realpath(os.path.join(root_path, *parts)) if parts else root_path
+    try:
+        if os.path.commonpath([root_path, target_dir]) != root_path:
+            return "", [], "目标目录越出媒体根目录"
+    except ValueError:
+        return "", [], "目标目录越出媒体根目录"
+    if os.path.exists(target_dir) and not os.path.isdir(target_dir):
+        return "", [], "目标目录已存在同名文件"
+    missing: list[str] = []
+    cursor = target_dir
+    while cursor != root_path and not os.path.exists(cursor):
+        missing.append(cursor)
+        parent = _parent(cursor)
+        if parent == cursor:
+            break
+        cursor = parent
+    missing.reverse()
+    return target_dir, missing, ""
+
+
+# ---------------------------------------------------------------------------
+# plan building
+# ---------------------------------------------------------------------------
+
+
+def _match_from_request(
+    request: dict, tmdb: TMDBClient
+) -> tuple[TMDBMatch | None, str]:
+    tmdb_id = request.get("tmdb_id")
+    media_type = request.get("media_type") or "movie"
+    if tmdb_id:
+        if not tmdb.enabled:
+            return None, "未配置 TMDB Token"
+        try:
+            match = tmdb.lookup(int(tmdb_id), media_type)
+            if match is None:
+                return None, "TMDB ID 不存在"
+            season = request.get("season")
+            episode = request.get("episode")
+            if media_type == "tv" and season and episode:
+                try:
+                    ep = tmdb.episode(int(tmdb_id), int(season), int(episode))
+                    match.episode_title = ep.get("name") or ""
+                except TMDBError:
+                    pass
+            return match, ""
+        except (TMDBError, ValueError, TypeError) as exc:
+            return None, f"TMDB: {exc}"
+    # Manual title without a TMDB id.
+    title = request.get("title") or ""
+    if title:
+        return (
+            TMDBMatch(
+                media_type=media_type,
+                title=title,
+                year=request.get("year"),
+                episode_title=request.get("episode_title") or "",
+            ),
+            "",
+        )
+    return None, ""
+
+
+def build_plan(
+    requests: list[dict],
+    settings: Settings,
+    db: Database,
+    probe_runner: ProbeRunner,
+    tmdb: TMDBClient,
+    *,
+    target_root: str | None = None,
+) -> dict:
+    plan_id = uuid.uuid4().hex
+    created = time.time()
+    ops: list[dict] = []
+    warnings: list[str] = []
+    folder_seen: set[str] = set()
+
+    for request in requests:
+        mode = str(request.get("mode") or settings.data.get("rename_mode") or "inplace")
+        if mode not in ("inplace", "organize"):
+            mode = "inplace"
+        organize = mode == "organize"
+        source = str(request.get("path") or "").strip()
+        if not source:
+            continue
+        source = os.path.abspath(source)
+        root = settings.find_root(source)
+        if root is None:
+            warnings.append(f"跳过不在媒体库列表内的路径：{source}")
+            continue
+        if not os.path.isfile(source) or os.path.islink(source):
+            warnings.append(f"跳过不存在或为符号链接的文件：{source}")
+            continue
+        try:
+            stat = os.stat(source)
+        except OSError as exc:
+            warnings.append(f"无法读取 {source}：{exc}")
+            continue
+        try:
+            media = probe_runner.probe(source)
+        except ProbeError as exc:
+            media = None
+            warnings.append(f"媒体探测失败 {os.path.basename(source)}：{exc}")
+
+        parsed = parse_release_name(os.path.basename(source))
+        parsed.web_source = best_web_source(
+            parsed.web_source, (media or {}).get("web_source")
+        )
+        media_type = request.get("media_type") or parsed.media_type
+        match, match_error = _match_from_request(request, tmdb)
+        if match_error:
+            warnings.append(f"{os.path.basename(source)}：{match_error}")
+
+        overrides = {
+            "title": request.get("title") or "",
+            "year": request.get("year"),
+            "season": request.get("season"),
+            "episode": request.get("episode"),
+            "episode_title": request.get("episode_title") or "",
+            "tmdb_id": request.get("tmdb_id"),
+            "media_type": media_type,
+            "websource": request.get("websource"),
+        }
+        overrides = {k: v for k, v in overrides.items() if v not in (None, "")}
+        overrides.update({k: v for k, v in (request.get("manual") or {}).items() if v not in (None, "")})
+        context = build_context(
+            parsed,
+            media,
+            match,
+            include_tmdb_tag=bool(settings.data["include_tmdb_tag"]),
+            overrides=overrides,
+            media_type=media_type,
+            allow_release_tags=bool(settings.data.get("allow_release_tags")),
+        )
+        if not context.get("title"):
+            warnings.append(
+                f"{os.path.basename(source)}：没有 TMDB 匹配，已跳过"
+                "（命名字段只使用 TMDB + ffprobe/MediaInfo）"
+            )
+            continue
+        missing = missing_required_fields(context, media_type) if settings.data.get("strict_validation", True) else []
+        if missing:
+            warnings.append(f"{os.path.basename(source)}：缺少必要字段：{'、'.join(missing)}，请补全或重新识别")
+            continue
+        template = settings.template_for(media_type, "file", mode=mode)
+        for token in ("title", "year", "source", "resolution", "video_codec_short", "hdr", "bit_depth_tag", "fps_tag", "audio"):
+            if "{" + token + "}" not in template:
+                warnings.append(f"{os.path.basename(source)}：模板未包含 {{{token}}}，新名称不会显示该字段")
+        try:
+            rendered = render_template(template, context)
+        except Exception as exc:
+            warnings.append(f"模板渲染失败 {os.path.basename(source)}：{exc}")
+            continue
+        stem = sanitize_component(rendered, 220)
+        extension = os.path.splitext(os.path.basename(source))[1]
+        create_dirs: list[str] = []
+        if organize:
+            target_dir, create_dirs, dir_error = _organize_target_dir(
+                root["path"], settings, context, media_type, target_root=target_root
+            )
+            if dir_error:
+                warnings.append(f"{os.path.basename(source)}：{dir_error}")
+                continue
+            target = os.path.join(target_dir, stem + extension)
+        else:
+            target = os.path.join(_parent(source), stem + extension)
+        status, reason = _classify(
+            source, target, "file", allow_missing_parent=organize
+        )
+        ops.append(
+            {
+                "kind": "file",
+                "source": source,
+                "target": target,
+                "status": status,
+                "reason": reason,
+                "size": stat.st_size,
+                "owner": source,
+                "mode": mode,
+                "create_dirs": create_dirs,
+            }
+        )
+        if status == "ok":
+            ops.extend(_sidecar_ops(
+                source, target, settings, source,
+                allow_missing_parent=organize,
+            ))
+            if not organize:
+                folder = _folder_op(source, settings, context, media_type, source, root["path"])
+                if folder and folder["source"] not in folder_seen:
+                    folder_seen.add(folder["source"])
+                    ops.append(folder)
+
+    summary = {
+        "total": len(ops),
+        "ok": sum(1 for op in ops if op["status"] == "ok"),
+        "same": sum(1 for op in ops if op["status"] == "same"),
+        "conflict": sum(1 for op in ops if op["status"] == "conflict"),
+        "missing": sum(1 for op in ops if op["status"] == "missing"),
+        "unsafe": sum(1 for op in ops if op["status"] == "unsafe"),
+        "files": sum(1 for op in ops if op["kind"] == "file"),
+        "sidecars": sum(1 for op in ops if op["kind"] == "sidecar"),
+        "folders": sum(1 for op in ops if op["kind"] == "folder"),
+    }
+    return {
+        "id": plan_id,
+        "created_at": created,
+        "ops": ops,
+        "warnings": warnings,
+        "summary": summary,
+        "settings": {
+            "dry_run_default": bool(settings.data["dry_run_default"]),
+            "rename_sidecars": bool(settings.data["rename_sidecars"]),
+            "rename_folders": bool(settings.data["rename_folders"]),
+            "rename_mode": (
+                "mixed" if len({op.get("mode") for op in ops if op.get("mode")}) > 1
+                else next(iter({op.get("mode") for op in ops if op.get("mode")}), "inplace")
+            ),
+        },
+    }
+
+
+def build_plan_cd2(
+    requests: list[dict],
+    settings: Settings,
+    db: Database,
+    probe_runner: ProbeRunner,
+    tmdb: TMDBClient,
+    *,
+    target_root: str | None = None,
+) -> dict:
+    """Build a plan for CD2 virtual paths; no local filesystem required."""
+    plan_id = uuid.uuid4().hex
+    created = time.time()
+    ops: list[dict] = []
+    warnings: list[str] = []
+    url = settings.data.get("cd2_url") or ""
+    auth = {
+        "username": settings.data.get("cd2_username", ""),
+        "password": settings.data.get("cd2_password", ""),
+        "token": settings.data.get("cd2_token", ""),
+    }
+    for request in requests:
+        mode = str(request.get("mode") or settings.data.get("rename_mode") or "inplace")
+        if mode not in ("inplace", "organize"):
+            mode = "inplace"
+        organize = mode == "organize"
+        source = "/" + str(request.get("path") or "").strip("/")
+        if source == "/":
+            continue
+        root = settings.find_root(source)
+        if root is None:
+            warnings.append(f"跳过不在媒体库列表内的路径：{source}")
+            continue
+        info = find_file(url, source, **auth)
+        if not info or info.get("is_dir"):
+            warnings.append(f"CD2 文件不存在：{source}")
+            continue
+        media = None
+        try:
+            link = download_url(url, source, **auth)
+            media = probe_runner.probe_remote(
+                source, link, size=info.get("size", 0), mtime=info.get("mtime", 0)
+            )
+        except Exception as exc:
+            warnings.append(f"CD2 探测失败 {posixpath.basename(source)}：{exc}")
+
+        parsed = parse_release_name(posixpath.basename(source))
+        media_type = request.get("media_type") or parsed.media_type
+        match, match_error = _match_from_request(request, tmdb)
+        if match_error:
+            warnings.append(f"{posixpath.basename(source)}：{match_error}")
+        overrides = {
+            "title": request.get("title") or "",
+            "year": request.get("year"),
+            "season": request.get("season"),
+            "episode": request.get("episode"),
+            "episode_title": request.get("episode_title") or "",
+            "tmdb_id": request.get("tmdb_id"),
+            "media_type": media_type,
+            "websource": request.get("websource"),
+        }
+        overrides = {k: v for k, v in overrides.items() if v not in (None, "")}
+        overrides.update({k: v for k, v in (request.get("manual") or {}).items() if v not in (None, "")})
+        context = build_context(
+            parsed, media, match,
+            include_tmdb_tag=bool(settings.data["include_tmdb_tag"]),
+            overrides=overrides, media_type=media_type,
+            allow_release_tags=bool(settings.data.get("allow_release_tags")),
+        )
+        if not context.get("title"):
+            warnings.append(f"{posixpath.basename(source)}：没有 TMDB 匹配，已跳过")
+            continue
+        missing = missing_required_fields(context, media_type) if settings.data.get("strict_validation", True) else []
+        if missing:
+            warnings.append(f"{posixpath.basename(source)}：缺少必要字段：{'、'.join(missing)}，请补全或重新识别")
+            continue
+        template = settings.template_for(media_type, "file", mode=mode)
+        for token in ("title", "year", "source", "resolution", "video_codec_short", "hdr", "bit_depth_tag", "fps_tag", "audio"):
+            if "{" + token + "}" not in template:
+                warnings.append(f"{posixpath.basename(source)}：模板未包含 {{{token}}}，新名称不会显示该字段")
+        try:
+            rendered = render_template(template, context)
+        except Exception as exc:
+            warnings.append(f"模板渲染失败 {posixpath.basename(source)}：{exc}")
+            continue
+        stem = sanitize_component(rendered, 220)
+        extension = posixpath.splitext(source)[1]
+        create_dirs: list[str] = []
+        if organize:
+            parts: list[str] = []
+            if bool(settings.data.get("organize_categories", True)):
+                parts.extend(_category_parts(context, media_type))
+            parts.extend(_render_path_parts(
+                settings.template_for(media_type, "folder", mode="organize"), context
+            ))
+            if media_type == "tv":
+                parts.extend(_render_path_parts(
+                    settings.template_for(media_type, "season", mode="organize"), context
+                ))
+            base_root = target_root or root["path"]
+            target_dir = posixpath.join(base_root, *parts) if parts else base_root
+            cursor = base_root
+            for part in parts:
+                cursor = posixpath.join(cursor, part)
+                create_dirs.append(cursor)
+            target = posixpath.join(target_dir, stem + extension)
+        else:
+            target = posixpath.join(posixpath.dirname(source), stem + extension)
+        if source == target:
+            status, reason = "same", "名称未变化"
+        elif find_file(url, target, **auth):
+            status, reason = "conflict", "目标已存在"
+        else:
+            status, reason = "ok", ""
+        ops.append({
+            "kind": "file", "source": source, "target": target,
+            "status": status, "reason": reason, "size": int(info.get("size") or 0),
+            "owner": source, "mode": mode, "create_dirs": create_dirs,
+            "backend": "cd2",
+        })
+
+    summary = {
+        "total": len(ops),
+        "ok": sum(1 for op in ops if op["status"] == "ok"),
+        "same": sum(1 for op in ops if op["status"] == "same"),
+        "conflict": sum(1 for op in ops if op["status"] == "conflict"),
+        "missing": sum(1 for op in ops if op["status"] == "missing"),
+        "unsafe": 0,
+        "files": sum(1 for op in ops if op["kind"] == "file"),
+        "sidecars": 0, "folders": 0,
+    }
+    modes = {op.get("mode") for op in ops if op.get("mode")}
+    return {
+        "id": plan_id, "created_at": created, "ops": ops,
+        "warnings": warnings, "summary": summary,
+        "settings": {
+            "dry_run_default": bool(settings.data["dry_run_default"]),
+            "rename_sidecars": bool(settings.data["rename_sidecars"]),
+            "rename_folders": bool(settings.data["rename_folders"]),
+            "rename_mode": "mixed" if len(modes) > 1 else next(iter(modes), "inplace"),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# execute / undo
+# ---------------------------------------------------------------------------
+
+
+def _rename(source: str, target: str) -> None:
+    if source != target and source.casefold() == target.casefold():
+        temp = source + f".my-rename-case-tmp-{uuid.uuid4().hex[:6]}"
+        os.rename(source, temp)
+        try:
+            os.rename(temp, target)
+        except OSError:
+            try:
+                os.rename(temp, source)
+            except OSError:
+                log.exception("failed to restore %s after case-only rename", source)
+            raise
+        return
+    os.rename(source, target)
+
+
+def _selected_ops(plan: dict, sources: list[str] | None) -> list[dict]:
+    if not sources:
+        return list(plan["ops"])
+    selected = {os.path.abspath(s) for s in sources}
+    return [op for op in plan["ops"] if op.get("owner") in selected]
+
+
+def _cleanup_local_dirs(source_dirs: list[str], settings: Settings) -> list[str]:
+    removed: list[str] = []
+    seen: set[str] = set()
+    for source_dir in source_dirs:
+        current = os.path.realpath(source_dir)
+        root = settings.find_root(current)
+        if not root:
+            continue
+        stop = os.path.realpath(root["path"])
+        while current != stop and current.startswith(stop + os.sep):
+            if current in seen:
+                break
+            seen.add(current)
+            try:
+                os.rmdir(current)
+            except OSError:
+                break
+            removed.append(current)
+            current = os.path.dirname(current)
+    return removed
+
+
+def _cleanup_remote_dirs(source_dirs: list[str], settings: Settings, auth: dict) -> list[str]:
+    removed: list[str] = []
+    seen: set[str] = set()
+    url = settings.data.get("cd2_url") or ""
+    for source_dir in source_dirs:
+        current = posixpath.normpath(source_dir)
+        root = None
+        for candidate in settings.data.get("roots") or []:
+            base = posixpath.normpath(candidate.get("path") or "")
+            if base and (current == base or current.startswith(base.rstrip("/") + "/")):
+                if root is None or len(base) > len(root):
+                    root = base
+        while root and current != root and current.startswith(root.rstrip("/") + "/"):
+            if current in seen:
+                break
+            seen.add(current)
+            if list_subfiles(url, current, **auth):
+                break
+            delete_file(url, current, **auth)
+            removed.append(current)
+            current = posixpath.dirname(current)
+    return removed
+
+
+def apply_plan(
+    plan: dict,
+    db: Database,
+    *,
+    sources: list[str] | None = None,
+    dry_run: bool = True,
+    confirm: bool = False,
+    settings: Settings | None = None,
+) -> dict:
+    if not dry_run and not confirm:
+        raise PlanError("实际执行需要 confirm=true")
+    ops = _selected_ops(plan, sources)
+    if any(op.get("backend") == "cd2" for op in ops):
+        if settings is None:
+            raise PlanError("CD2 原生计划缺少连接配置")
+        return _apply_plan_cd2(
+            plan, db, ops, settings,
+            dry_run=dry_run, confirm=confirm,
+        )
+    # File and sidecar operations first, folder operations last.
+    order = {"file": 0, "sidecar": 1, "folder": 2}
+    ops = sorted(ops, key=lambda op: (order.get(op.get("kind"), 9), op.get("source", "")))
+
+    results: list[dict] = []
+    batch_id = uuid.uuid4().hex
+    with _APPLY_LOCK:
+        for op in ops:
+            entry = dict(op)
+            if op.get("status") != "ok":
+                entry["result"] = "skipped"
+                entry["error"] = op.get("reason") or op.get("status")
+                results.append(entry)
+                continue
+            source, target = op["source"], op["target"]
+            organize = op.get("mode") == "organize"
+            created_dirs: list[str] = []
+            if not dry_run and op.get("create_dirs"):
+                try:
+                    for directory in op["create_dirs"]:
+                        if os.path.isdir(directory):
+                            continue
+                        os.makedirs(directory, exist_ok=False)
+                        created_dirs.append(directory)
+                except OSError as exc:
+                    entry["result"] = "error"
+                    entry["error"] = f"创建目标目录失败：{exc}"
+                    for directory in reversed(created_dirs):
+                        try:
+                            os.rmdir(directory)
+                        except OSError:
+                            pass
+                    results.append(entry)
+                    continue
+            status, reason = _classify(
+                source, target, op.get("kind", "file"),
+                allow_missing_parent=organize and dry_run,
+            )
+            if status != "ok" and status != "same":
+                entry["result"] = "error" if status not in ("conflict", "missing") else status
+                entry["error"] = reason
+                for directory in reversed(created_dirs):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
+                results.append(entry)
+                continue
+            if status == "same":
+                entry["result"] = "same"
+                entry["created_dirs"] = created_dirs
+                results.append(entry)
+                continue
+            if dry_run:
+                entry["result"] = "would_rename"
+                results.append(entry)
+                continue
+            try:
+                _rename(source, target)
+                entry["result"] = "renamed"
+                entry["error"] = ""
+                entry["created_dirs"] = created_dirs
+            except OSError as exc:
+                entry["result"] = "error"
+                entry["error"] = str(exc)
+                for directory in reversed(created_dirs):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
+                log.exception("rename failed: %s -> %s", source, target)
+            results.append(entry)
+
+    actual = [r for r in results if r.get("result") == "renamed"]
+    cleaned_dirs: list[str] = []
+    if not dry_run and settings is not None and settings.data.get("delete_empty_dirs", True):
+        source_dirs = [
+            os.path.dirname(r.get("source", ""))
+            for r in actual
+            if r.get("mode") == "organize" and r.get("source")
+        ]
+        cleaned_dirs = _cleanup_local_dirs(source_dirs, settings)
+    summary = {
+        "total": len(results),
+        "renamed": len(actual),
+        "would_rename": sum(1 for r in results if r.get("result") == "would_rename"),
+        "same": sum(1 for r in results if r.get("result") == "same"),
+        "skipped": sum(1 for r in results if r.get("result") == "skipped"),
+        "error": sum(1 for r in results if r.get("result") == "error"),
+        "conflict": sum(1 for r in results if r.get("result") == "conflict"),
+        "missing": sum(1 for r in results if r.get("result") == "missing"),
+    }
+
+    batch_created = False
+    if not dry_run and actual:
+        db.create_batch(batch_id, dry_run=False, summary=summary)
+        batch_created = True
+        db.add_operations(
+            batch_id,
+            [
+                {
+                    "kind": r.get("kind", "file"),
+                    "source": r.get("source", ""),
+                    "target": r.get("target", ""),
+                    "status": r.get("result", ""),
+                    "reason": r.get("error", ""),
+                    "size": r.get("size", 0),
+                    "created_dirs": r.get("created_dirs", []),
+                }
+                for r in results
+                if r.get("result") in ("renamed", "error", "skipped", "conflict", "missing")
+            ],
+        )
+
+    return {
+        "plan_id": plan["id"],
+        "batch_id": batch_id if batch_created else "",
+        "dry_run": dry_run,
+        "results": results,
+        "summary": summary,
+        "cleaned_dirs": cleaned_dirs,
+    }
+
+
+def _apply_plan_cd2(
+    plan: dict, db: Database, ops: list[dict], settings: Settings,
+    *, dry_run: bool, confirm: bool,
+) -> dict:
+    url = settings.data.get("cd2_url") or ""
+    auth = {
+        "username": settings.data.get("cd2_username", ""),
+        "password": settings.data.get("cd2_password", ""),
+        "token": settings.data.get("cd2_token", ""),
+    }
+    results: list[dict] = []
+    batch_id = uuid.uuid4().hex
+    with _APPLY_LOCK:
+        for op in ops:
+            entry = dict(op)
+            if op.get("status") != "ok":
+                entry["result"] = "skipped"
+                entry["error"] = op.get("reason") or op.get("status")
+                results.append(entry)
+                continue
+            source, target = op["source"], op["target"]
+            if source == target:
+                entry["result"] = "same"
+                results.append(entry)
+                continue
+            if dry_run:
+                entry["result"] = "would_rename"
+                results.append(entry)
+                continue
+            created: list[str] = []
+            try:
+                for directory in op.get("create_dirs") or []:
+                    if find_file(url, directory, **auth):
+                        continue
+                    parent = posixpath.dirname(directory)
+                    name = posixpath.basename(directory)
+                    create_folder(url, parent, name, **auth)
+                    created.append(directory)
+                target_dir = posixpath.dirname(target)
+                target_name = posixpath.basename(target)
+                if posixpath.dirname(source) == target_dir:
+                    rename_file(url, source, target_name, **auth)
+                else:
+                    moved = move_file(url, [source], target_dir, **auth)
+                    moved_path = (moved.get("paths") or [posixpath.join(target_dir, posixpath.basename(source))])[0]
+                    if posixpath.basename(moved_path) != target_name:
+                        rename_file(url, moved_path, target_name, **auth)
+                entry["result"] = "renamed"
+                entry["error"] = ""
+                entry["created_dirs"] = created
+            except Exception as exc:
+                entry["result"] = "error"
+                entry["error"] = str(exc)
+                entry["created_dirs"] = created
+                log.exception("CD2 rename failed: %s -> %s", source, target)
+            results.append(entry)
+    actual = [r for r in results if r.get("result") == "renamed"]
+    cleaned_dirs: list[str] = []
+    if not dry_run and settings.data.get("delete_empty_dirs", True):
+        source_dirs = [
+            os.path.dirname(r.get("source", ""))
+            for r in actual
+            if r.get("mode") == "organize" and r.get("source")
+        ]
+        cleaned_dirs = _cleanup_local_dirs(source_dirs, settings)
+    summary = {
+        "total": len(results), "renamed": len(actual),
+        "would_rename": sum(1 for r in results if r.get("result") == "would_rename"),
+        "same": sum(1 for r in results if r.get("result") == "same"),
+        "skipped": sum(1 for r in results if r.get("result") == "skipped"),
+        "error": sum(1 for r in results if r.get("result") == "error"),
+        "conflict": sum(1 for r in results if r.get("result") == "conflict"),
+        "missing": sum(1 for r in results if r.get("result") == "missing"),
+    }
+    batch_created = False
+    if not dry_run and actual:
+        db.create_batch(batch_id, dry_run=False, summary=summary)
+        batch_created = True
+        db.add_operations(batch_id, [
+            {
+                "kind": r.get("kind", "file"), "source": r.get("source", ""),
+                "target": r.get("target", ""), "status": r.get("result", ""),
+                "reason": r.get("error", ""), "size": r.get("size", 0),
+                "created_dirs": r.get("created_dirs", []),
+            }
+            for r in results
+            if r.get("result") in ("renamed", "error", "skipped", "conflict", "missing")
+        ])
+    return {
+        "plan_id": plan["id"], "batch_id": batch_id if batch_created else "",
+        "dry_run": dry_run, "results": results, "summary": summary,
+        "cleaned_dirs": cleaned_dirs,
+    }
+
+
+def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) -> dict:
+    batch = db.get_batch(batch_id)
+    if not batch:
+        raise PlanError("批次不存在")
+    if batch.get("status") == "undone":
+        raise PlanError("该批次已经撤销过")
+    if batch.get("dry_run"):
+        raise PlanError("预览批次不能撤销")
+
+    results: list[dict] = []
+    with _APPLY_LOCK:
+        for op in reversed(batch.get("operations", [])):
+            if op.get("status") != "renamed":
+                continue
+            target, source = op["target"], op["source"]
+            remote = (
+                settings is not None
+                and (not os.path.lexists(target) or not os.path.lexists(source))
+                and target.startswith("/")
+            )
+            if remote:
+                url = settings.data.get("cd2_url") or ""
+                auth = {
+                    "username": settings.data.get("cd2_username", ""),
+                    "password": settings.data.get("cd2_password", ""),
+                    "token": settings.data.get("cd2_token", ""),
+                }
+                if not find_file(url, target, **auth):
+                    results.append({**op, "result": "missing", "error": "目标已不存在"})
+                    continue
+                if find_file(url, source, **auth):
+                    results.append({**op, "result": "conflict", "error": "原名称已被占用"})
+                    continue
+                try:
+                    if posixpath.dirname(target) == posixpath.dirname(source):
+                        rename_file(url, target, posixpath.basename(source), **auth)
+                    else:
+                        moved = move_file(url, [target], posixpath.dirname(source), **auth)
+                        moved_path = (moved.get("paths") or [posixpath.join(posixpath.dirname(source), posixpath.basename(target))])[0]
+                        if posixpath.basename(moved_path) != posixpath.basename(source):
+                            rename_file(url, moved_path, posixpath.basename(source), **auth)
+                    results.append({**op, "result": "restored"})
+                except Exception as exc:
+                    results.append({**op, "result": "error", "error": str(exc)})
+                continue
+            if not os.path.lexists(target):
+                results.append({**op, "result": "missing", "error": "目标已不存在"})
+                continue
+            if os.path.lexists(source):
+                results.append({**op, "result": "conflict", "error": "原名称已被占用"})
+                continue
+            try:
+                _rename(target, source)
+                for directory in reversed(op.get("created_dirs") or []):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
+                results.append({**op, "result": "restored"})
+                db.update_operation_status(op["id"], "undone", "")
+            except OSError as exc:
+                results.append({**op, "result": "error", "error": str(exc)})
+    all_ok = all(r.get("result") == "restored" for r in results)
+    db.mark_batch_undone(batch_id, "undone" if all_ok else "undo_partial")
+    return {
+        "batch_id": batch_id,
+        "status": "undone" if all_ok else "undo_partial",
+        "results": results,
+        "summary": {
+            "restored": sum(1 for r in results if r.get("result") == "restored"),
+            "conflict": sum(1 for r in results if r.get("result") == "conflict"),
+            "missing": sum(1 for r in results if r.get("result") == "missing"),
+            "error": sum(1 for r in results if r.get("result") == "error"),
+        },
+    }

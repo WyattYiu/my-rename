@@ -1,0 +1,311 @@
+from __future__ import annotations
+
+import pytest
+
+from app.probe.ffprobe import DeepHdr
+from app.probe.merge import merge_media_info
+
+
+def _ff_video(**overrides):
+    video = {
+        "codec_type": "video",
+        "codec_name": "hevc",
+        "profile": "Main 10",
+        "width": 3840,
+        "height": 2160,
+        "pix_fmt": "yuv420p10le",
+        "avg_frame_rate": "24000/1001",
+        "r_frame_rate": "24000/1001",
+        "color_transfer": "smpte2084",
+        "color_primaries": "bt2020",
+        "color_space": "bt2020nc",
+        "side_data_list": [],
+    }
+    video.update(overrides)
+    return video
+
+
+def _ffprobe(video=None, audios=None):
+    streams = [video or _ff_video()]
+    streams.extend(audios or [])
+    return {
+        "streams": streams,
+        "format": {"format_name": "matroska,webm", "duration": "7200.5", "bit_rate": "60000000"},
+        "chapters": [{"id": 1}],
+    }
+
+
+def _mi(video=None, audios=None):
+    tracks = [
+        {"@type": "General", "Format": "Matroska", "Duration": "7200.5", "OverallBitRate": "60000000"},
+        video or {
+            "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+            "BitDepth": "10", "FrameRate": "23.976", "ScanType": "Progressive",
+            "HDR_Format": "SMPTE ST 2086", "HDR_Format_Compatibility": "HDR10",
+        },
+    ]
+    tracks.extend(audios or [])
+    return {"media": {"track": tracks}}
+
+
+def _audio(**overrides):
+    data = {
+        "@type": "Audio", "Format": "E-AC-3", "Channels": "6",
+        "ChannelLayout": "L R C LFE Ls Rs", "Language": "en", "BitRate": "640000",
+    }
+    data.update(overrides)
+    return data
+
+
+def _ff_audio(**overrides):
+    data = {
+        "codec_type": "audio", "codec_name": "eac3", "channels": 6,
+        "channel_layout": "5.1", "bit_rate": "640000",
+        "tags": {"language": "eng"}, "disposition": {"default": 1},
+    }
+    data.update(overrides)
+    return data
+
+
+def test_h264_codec_and_short_name():
+    ff = _ffprobe(video=_ff_video(codec_name="h264", profile="High", width=1920, height=1080))
+    mi_video = {
+        "@type": "Video", "Format": "AVC", "Format_Profile": "High",
+        "Width": "1920", "Height": "1080", "BitDepth": "8",
+        "HDR_Format": "SMPTE ST 2086", "HDR_Format_Compatibility": "HDR10",
+        "transfer_characteristics": "PQ",
+    }
+    info = merge_media_info("/x.mkv", ff, _mi(video=mi_video), size=1)
+    assert info.video.codec == "H.264"
+    assert info.video.codec_short == "H.264"
+    assert info.video.resolution == "1080p"
+
+
+def test_dolby_vision_profile8_side_data():
+    ff = _ffprobe(
+        video=_ff_video(
+            side_data_list=[
+                {
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 8,
+                    "dv_level": 6,
+                    "dv_bl_signal_compatibility_id": 1,
+                    "bl_present_flag": 1,
+                    "el_present_flag": 0,
+                    "rpu_present_flag": 1,
+                }
+            ]
+        )
+    )
+    info = merge_media_info("/x.mkv", ff, _mi(), size=1)
+    hdr = info.video.hdr
+    assert hdr.label == "DV P8.HDR10"
+    assert "Dolby Vision P8" in hdr.display
+    assert hdr.dolby_vision.profile == 8
+    assert hdr.dolby_vision.compatibility == "HDR10"
+    assert hdr.dolby_vision.settings == "BL+RPU"
+    assert hdr.dolby_vision.rpu_present is True
+    assert hdr.dolby_vision.el_present is False
+
+
+@pytest.mark.parametrize(
+    "profile,settings,compat,expected",
+    [
+        ("dvhe.05.06", "BL+RPU", "", "DV P5"),
+        ("dvhe.07.06", "BL+EL+RPU", "HDR10", "DV P7.HDR10"),
+        ("dvhe.08.06", "BL+RPU", "HDR10", "DV P8.HDR10"),
+    ],
+)
+def test_dolby_vision_from_mediainfo(profile, settings, compat, expected):
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "Dolby Vision / SMPTE ST 2086",
+        "HDR_Format_Profile": profile, "HDR_Format_Settings": settings,
+        "HDR_Format_Compatibility": compat, "transfer_characteristics": "PQ",
+    }
+    ff = _ffprobe(video=_ff_video())
+    info = merge_media_info("/x.mkv", ff, _mi(video=mi_video), size=1)
+    hdr = info.video.hdr
+    assert hdr.label == expected
+    assert hdr.dolby_vision.profile == int(profile.split(".")[1])
+
+
+def test_hdr10_plus_from_mediainfo():
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "SMPTE ST 2094 App 4",
+        "transfer_characteristics": "PQ",
+    }
+    info = merge_media_info("/x.mkv", _ffprobe(), _mi(video=mi_video), size=1)
+    assert info.video.hdr.hdr10_plus is True
+    assert info.video.hdr.label == "HDR10+"
+    assert info.video.hdr.display == "HDR10+"
+
+
+def test_hdr_vivid_from_mediainfo():
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "HDR Vivid",
+        "transfer_characteristics": "HLG",
+    }
+    ff = _ffprobe(video=_ff_video(color_transfer="arib-std-b67"))
+    info = merge_media_info("/x.mp4", ff, _mi(video=mi_video), size=1)
+    assert info.video.hdr.hdr_vivid is True
+    assert info.video.hdr.label == "HDR Vivid"
+    assert "HDR Vivid" in info.video.hdr.display
+
+
+def test_hdr_vivid_from_deep_frame_scan():
+    ff = _ffprobe(video=_ff_video(color_transfer="arib-std-b67"))
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "HLG", "transfer_characteristics": "HLG",
+    }
+    info = merge_media_info(
+        "/x.mkv", ff, _mi(video=mi_video), deep=DeepHdr(hdr_vivid=True), size=1
+    )
+    assert info.video.hdr.hdr_vivid is True
+    assert info.video.hdr.label == "HDR Vivid"
+
+
+def test_sdr():
+    ff = _ffprobe(
+        video=_ff_video(color_transfer="bt709", color_primaries="bt709", color_space="bt709")
+    )
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "1080",
+        "BitDepth": "8", "transfer_characteristics": "BT.709",
+    }
+    info = merge_media_info("/x.mkv", ff, _mi(video=mi_video), size=1)
+    assert info.video.hdr.sdr is True
+    assert info.video.hdr.label == ""
+
+
+def test_truehd_atmos_and_best_track():
+    ff = _ffprobe(
+        audios=[
+            _ff_audio(
+                codec_name="truehd", channels=8, channel_layout="7.1", bit_rate="4000000",
+                tags={"language": "eng", "title": "Atmos"}, disposition={"default": 1},
+            ),
+            _ff_audio(codec_name="aac", channels=2, channel_layout="stereo", bit_rate="192000",
+                      tags={"language": "chi"}),
+        ]
+    )
+    mi_audios = [
+        _audio(Format="MLP FBA", Format_Commercial_IfAny="Dolby Atmos",
+               Format_AdditionalFeatures="Dolby Atmos", Channels="8",
+               ChannelLayout="L R C LFE Ls Rs Lb Rb", Language="en", Title="Atmos"),
+        _audio(Format="AAC", Channels="2", ChannelLayout="L R", Language="zh", BitRate="192000"),
+    ]
+    info = merge_media_info("/x.mkv", ff, _mi(audios=mi_audios), size=1)
+    assert len(info.audios) == 2
+    best = info.best_audio
+    assert best.codec == "TrueHD"
+    assert best.atmos is True
+    assert best.label == "TrueHD7.1.Atmos"
+    assert best.channel_layout == "7.1"
+
+
+def test_dts_x():
+    ff = _ffprobe(
+        audios=[
+            _ff_audio(
+                codec_name="dts", channels=8, channel_layout="7.1",
+                profile="DTS-HD MA", tags={"language": "eng", "title": "DTS:X"},
+            )
+        ]
+    )
+    mi_audios = [
+        _audio(Format="DTS", Format_Commercial_IfAny="DTS:X",
+               Format_AdditionalFeatures="DTS:X", Channels="8",
+               ChannelLayout="L R C LFE Ls Rs Lb Rb", Language="en"),
+    ]
+    info = merge_media_info("/x.mkv", ff, _mi(audios=mi_audios), size=1)
+    audio = info.audios[0]
+    assert audio.dtsx is True
+    assert audio.codec == "DTS-X"
+    assert audio.label == "DTS-X.7.1"
+
+
+def test_audio_vivid_from_mediainfo_only():
+    ff = _ffprobe(audios=[])
+    mi_audios = [
+        _audio(
+            Format="AVS3-P3", Format_Commercial_IfAny="Audio Vivid",
+            CodecID="av3a", Channels="6", ChannelLayout="L R C LFE Ls Rs",
+            Language="zh", Title="菁彩声",
+        )
+    ]
+    info = merge_media_info("/x.mp4", ff, _mi(audios=mi_audios), size=1)
+    audio = info.audios[0]
+    assert audio.audio_vivid is True
+    assert audio.codec == "AudioVivid"
+    assert audio.label == "Audio Vivid.5.1"
+    assert audio.language == "zh"
+
+
+def test_audio_vivid_preferred_language():
+    ff = _ffprobe(
+        audios=[
+            _ff_audio(codec_name="truehd", channels=8, channel_layout="7.1",
+                      tags={"language": "eng"}),
+            _ff_audio(codec_name="aac", channels=2, channel_layout="stereo",
+                      tags={"language": "chi"}),
+        ]
+    )
+    mi_audios = [
+        _audio(Format="MLP FBA", Format_Commercial_IfAny="Dolby Atmos", Channels="8",
+               ChannelLayout="L R C LFE Ls Rs Lb Rb", Language="en"),
+        _audio(Format="AAC", Channels="2", ChannelLayout="L R", Language="zh"),
+    ]
+    info = merge_media_info(
+        "/x.mkv", ff, _mi(audios=mi_audios), size=1, prefer_lang="zh"
+    )
+    assert info.best_audio.language == "zh"
+
+
+def test_resolution_1080p_for_scope_frame():
+    ff = _ffprobe(video=_ff_video(width=1920, height=800, avg_frame_rate="24000/1001"))
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "800",
+        "BitDepth": "10", "ScanType": "Progressive", "HDR_Format": "SMPTE ST 2086",
+        "transfer_characteristics": "PQ",
+    }
+    info = merge_media_info("/x.mkv", ff, _mi(video=mi_video), size=1)
+    assert info.video.resolution == "1080p"
+    assert info.video.aspect_ratio == "2.40:1"
+    assert info.video.fps_text == "23.976"
+
+
+def test_dolby_vision_without_profile_uses_dv_hdr10():
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "Dolby Vision / SMPTE ST 2086",
+        "HDR_Format_Compatibility": "HDR10", "transfer_characteristics": "PQ",
+    }
+    ff = {"streams": [{"codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160}]}
+    info = merge_media_info("/x.mkv", ff, {"media": {"track": [mi_video]}}, size=1)
+    assert info.video.hdr.label == "DV.HDR10"
+
+
+def test_dolby_vision_profile8_with_hdr10_plus():
+    ff = _ffprobe(
+        video=_ff_video(
+            side_data_list=[{
+                "side_data_type": "DOVI configuration record",
+                "dv_profile": 8, "dv_level": 6,
+                "dv_bl_signal_compatibility_id": 1,
+                "bl_present_flag": 1, "el_present_flag": 0, "rpu_present_flag": 1,
+            }],
+        )
+    )
+    mi_video = {
+        "@type": "Video", "Format": "HEVC", "Width": "3840", "Height": "2160",
+        "BitDepth": "10", "HDR_Format": "Dolby Vision / SMPTE ST 2094 App 4",
+        "HDR_Format_Compatibility": "HDR10", "transfer_characteristics": "PQ",
+    }
+    info = merge_media_info("/x.mkv", ff, _mi(video=mi_video), size=1)
+    assert info.video.hdr.hdr10_plus is True
+    assert info.video.hdr.label == "DV P8.HDR10+"
+    assert "HDR10+" in info.video.hdr.display

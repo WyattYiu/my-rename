@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>my-rename · 云盘影视整理</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e14'/%3E%3Cpath d='M8 9h10M8 16h16M8 23h8' stroke='%235eead4' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <header class="topbar">
+    <div class="brand" data-goto="dashboard">
+      <div class="logo">
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M6 7.5A3.5 3.5 0 0 1 9.5 4h9.2a3 3 0 0 1 2.2.9l6.2 6.2a3 3 0 0 1 .9 2.2v10.2a3.5 3.5 0 0 1-3.5 3.5h-15A3.5 3.5 0 0 1 6 23.5z" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M11 12h7M11 16.5h9M11 21h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M21.5 4.8V11h6.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name">my-rename</div>
+        <div class="brand-sub">CD2 · TMDB · ffprobe</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-goto="dashboard">概览</button>
+      <button class="nav-item" data-goto="scan">扫描整理</button>
+      <button class="nav-item" data-goto="probe">媒体探测</button>
+      <button class="nav-item" data-goto="cd2">CD2 助手</button>
+      <button class="nav-item" data-goto="settings">设置</button>
+    </nav>
+    <div class="top-status">
+      <span class="dot" id="engine-dot"></span>
+      <span id="engine-text">检测引擎…</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ============================ dashboard ============================ -->
+    <section class="page active" id="page-dashboard">
+      <div class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow">CLOUD MEDIA · AUTO ORGANIZE</div>
+          <h1>云盘影片，<span>自动整理</span></h1>
+          <p>直接读取 CD2 的 115 目录，探测码流并匹配 TMDB，按电影 / 剧集自动改名和整理。不下载、不重新上传。</p>
+          <div class="hero-actions">
+            <button class="btn primary" data-goto="scan">开始整理</button>
+            <button class="btn ghost" data-goto="settings">连接 TMDB</button>
+          </div>
+          <div class="hero-tags">
+            <span>Dolby Vision P5/P7/P8</span>
+            <span>HDR Vivid</span>
+            <span>Audio Vivid</span>
+            <span>Atmos / DTS:X</span>
+          </div>
+        </div>
+        <div class="hero-visual" aria-hidden="true">
+          <div class="orbit orbit-1"></div>
+          <div class="orbit orbit-2"></div>
+          <div class="file-card">
+            <div class="file-card-top">
+              <span class="mini-badge">MKV</span>
+              <span class="file-dots">•••</span>
+            </div>
+            <div class="file-line w70"></div>
+            <div class="file-line w90"></div>
+            <div class="file-line w55"></div>
+            <div class="file-chips">
+              <span>2160p</span><span>DV P8</span><span>Atmos</span>
+            </div>
+          </div>
+          <div class="float-chip chip-a">ffprobe ✓</div>
+          <div class="float-chip chip-b">TMDB ✓</div>
+        </div>
+      </div>
+
+      <div class="stat-grid" id="dash-stats"></div>
+
+      <div class="card dashboard-active-card hidden" id="dash-active-card">
+        <div class="card-head">
+          <div><h3>正在进行的扫描整理</h3><p>所有媒体库的实时进度</p></div>
+          <span class="badge" id="dash-active-count">0</span>
+        </div>
+        <div id="dash-active-list" class="dash-active-list"></div>
+      </div>
+
+    </section>
+
+    <!-- ============================ scan ============================ -->
+    <section class="page" id="page-scan">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">SCAN &amp; RENAME</div>
+          <h1>扫描整理</h1>
+          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每部电影/剧集信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
+        </div>
+      </div>
+
+      <div class="card scan-library-card">
+        <div class="card-head">
+          <div>
+            <h3>媒体库</h3>
+            <p>加入列表即允许操作；每个库独立任务并行扫描</p>
+          </div>
+          <div class="inline-actions">
+            <button class="btn tiny primary" id="btn-scan-all">全部开始整理</button>
+            <button class="btn tiny ghost" id="btn-scan-all-only">全部仅扫描</button>
+            <button class="btn tiny ghost" id="btn-cancel-all">全部中断</button>
+            <button class="btn tiny ghost" id="btn-scan-pick">选择目录</button>
+          </div>
+        </div>
+        <div id="scan-roots" class="scan-roots"></div>
+      </div>
+
+      <div class="card hidden" id="scan-results-card">
+        <div class="results-head">
+          <div class="chips" id="scan-stats"></div>
+          <div class="results-tools">
+            <label class="check"><input type="checkbox" id="only-review"> <span>只看匹配失败</span></label>
+            <input class="input search" id="item-filter" placeholder="筛选片名 / 路径 / 编码">
+            <button class="btn tiny ghost" id="btn-export-failures">导出失败 TXT</button>
+            <button class="btn tiny ghost" id="btn-select-all">全选</button>
+          </div>
+        </div>
+        <div class="match-failures hidden" id="match-failures">
+          <div class="match-fail-head">
+            <div><strong>TMDB 匹配失败汇总</strong> <span id="match-fail-summary" class="muted"></span></div>
+            <div class="inline-actions">
+              <button class="btn tiny ghost" id="btn-rematch-all">重新识别全部</button>
+            </div>
+          </div>
+          <div id="match-failure-list" class="match-failure-list"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="items-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="check-all"></th>
+                <th colspan="6">原文件名 → 新名称（路径在下方）</th>
+                <th class="col-act"></th>
+              </tr>
+            </thead>
+            <tbody id="items-body"></tbody>
+          </table>
+        </div>
+        <div class="direct-progress hidden" id="direct-progress">
+          <div class="progress"><div class="progress-bar" id="direct-bar"></div></div>
+          <div class="progress-meta"><span id="direct-text">准备中…</span><span id="direct-pct">0%</span></div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ============================ probe ============================ -->
+    <section class="page" id="page-probe">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">MEDIA INSPECTOR</div>
+          <h1>媒体探测</h1>
+          <p>单独查看一个文件的完整视频/音频信息：编码、分辨率、帧率、HDR、音轨，以及每项结论来自 ffprobe 还是 MediaInfo。</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="probe-controls">
+          <input class="input" id="probe-path" placeholder="/115open/电影/某部电影.mkv 或目录">
+          <button class="btn tiny ghost" id="btn-probe-pick">选择文件</button>
+          <button class="btn tiny ghost" id="btn-probe-pick-dir">选择目录</button>
+          <button class="btn primary" id="btn-probe">探测文件</button>
+          <button class="btn tiny ghost" id="btn-probe-log">探测日志</button>
+        </div>
+        <div class="row-2">
+          <label class="field"><span>目录整理模式</span>
+            <select id="preview-mode">
+              <option value="inplace">原地重命名</option>
+              <option value="organize">目录整理</option>
+            </select>
+          </label>
+          <label class="field"><span>目标目录（目录整理时）</span>
+            <div class="input-with-button"><input id="preview-target" readonly placeholder="选择整理目标目录"><button class="btn tiny ghost" id="btn-preview-target">选择</button></div>
+          </label>
+        </div>
+        <div class="inline-actions">
+          <button class="btn primary" id="btn-preview-dir">预览目录最终路径</button>
+          <button class="btn tiny ghost" id="btn-preview-log">预览日志</button>
+          <span class="hint" id="preview-state"></span>
+        </div>
+        <p class="hint">选目录后可预览每个文件的最终文件名和完整目标路径；不会执行改名。</p>
+      </div>
+      <div id="directory-preview"></div>
+      <div id="probe-result"></div>
+    </section>
+
+    <!-- ============================ local CD2 helper ============================ -->
+    <section class="page" id="page-cd2">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">LOCAL CLOUDDRIVE2 · NO BUNDLED IMAGE</div>
+          <h1>CD2 助手</h1>
+          <p>连接你已经在 NAS 上运行的 CloudDrive2。my-rename 不构建、不启动 CD2，只做连接检查和后台本地挂载监听。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>本地 CD2 连接</h3>
+        <label class="field"><span>CD2 地址</span><input id="cd2-url" placeholder="http://127.0.0.1:19798"></label>
+        <div class="row-2">
+          <label class="field"><span>用户名</span><input id="cd2-username" autocomplete="username" placeholder="CD2 登录邮箱或用户名"></label>
+          <label class="field"><span>密码</span><input type="password" id="cd2-password" autocomplete="current-password" placeholder="留空表示不修改"></label>
+        </div>
+        <p class="hint">本地挂载目录的后台监听<b>不需要</b> CD2 账号密码；用户名/密码只用于“测试连接”调用 CD2 gRPC API。</p>
+        <div class="inline-actions">
+          <button class="btn tiny ghost" id="btn-cd2-test">测试连接</button>
+          <button class="btn tiny ghost" id="btn-cd2-save">保存配置</button>
+        </div>
+        <p class="hint">CD2 只用于连接测试和网盘目录浏览；扫描、探测、改名通过 CD2 API 完成，不需要本地挂载。</p>
+      </div>
+    </section>
+
+    <!-- ============================ settings ============================ -->
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">CONFIGURATION</div>
+          <h1>设置</h1>
+          <p>配置只保存在容器内的 <code>/data/config.json</code>，不会上传到任何第三方。</p>
+        </div>
+      </div>
+
+      <div class="grid-2 settings-grid">
+        <div class="card">
+          <h3>TMDB</h3>
+          <label class="field">
+            <span>API Read Access Token <em>v4 Bearer 或 v3 API Key</em></span>
+            <input type="password" id="set-tmdb-token" placeholder="留空表示不修改已保存的 Token">
+          </label>
+          <label class="field">
+            <span>HTTP 代理地址（可选）</span>
+            <input id="set-proxy" placeholder="http://127.0.0.1:7890">
+          </label>
+          <p class="hint">用于 TMDB API 和 TMDB 图片；不代理 CD2。</p>
+          <div class="row-3">
+            <label class="field">
+              <span>首要语言</span>
+              <select id="set-tmdb-lang">
+                <option value="zh-CN">简体中文（zh-CN）</option>
+                <option value="zh-SG">新加坡中文（zh-SG）</option>
+                <option value="zh-TW">繁体中文（zh-TW）</option>
+                <option value="en-US">English（en-US）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>次要语言</span>
+              <select id="set-tmdb-fallback">
+                <option value="zh-SG">新加坡中文（zh-SG）</option>
+                <option value="zh-CN">简体中文（zh-CN）</option>
+                <option value="zh-TW">繁体中文（zh-TW）</option>
+                <option value="en-US">English（en-US）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>匹配阈值</span>
+              <input type="number" id="set-threshold" min="0" max="1" step="0.05">
+            </label>
+          </div>
+          <div class="inline-actions">
+            <button class="btn tiny ghost" id="btn-test-tmdb">测试连接</button>
+            <span class="hint" id="tmdb-state"></span>
+          </div>
+          <div id="tmdb-test-result" class="connect-test hidden"></div>
+        </div>
+
+        <div class="card">
+          <h3>探测与音频</h3>
+          <div class="row-2">
+            <label class="field">
+              <span>动态 HDR 探测</span>
+              <select id="set-deep-hdr">
+                <option value="always">精确（推荐，总是解码多帧）</option>
+                <option value="auto">自动（较快，可能漏 HDR Vivid）</option>
+                <option value="off">关闭（不推荐）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>首选音轨语言</span>
+              <input id="set-audio-lang" placeholder="如 zh / en，留空按质量">
+            </label>
+          </div>
+          <div class="row-2">
+            <label class="field"><span>并发探测数</span><input type="number" id="set-concurrency" min="1" max="8"></label>
+            <label class="field"><span>单文件超时（秒）</span><input type="number" id="set-timeout" min="30" max="1800"></label>
+            <label class="field"><span>ffprobe 超时（秒）</span><input type="number" id="set-ffprobe-timeout" min="1" max="600"></label>
+          </div>
+          <div class="row-2">
+            <label class="field"><span>探测读取上限（MB）</span><input type="number" id="set-read-mb" min="8" max="512"></label>
+            <label class="field"><span>最小文件大小（MB，过滤样片）</span><input type="number" id="set-minsize" min="0"></label>
+          </div>
+          <div class="row-2">
+            <label class="field"><span>扫描文件间隔（秒，防限流）</span><input type="number" id="set-scan-interval" min="0" max="60" step="0.5"></label>
+            <label class="field"><span>每发现文件数（个）</span><input type="number" id="set-discover-batch" min="10" max="5000"></label>
+            <label class="field"><span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5"></label>
+          </div>
+          <p class="hint">默认按精确优先：MediaInfo 全速解析 + ffprobe 大 probesize + 首 10 帧动态 HDR 检测。慢一些，但尽量不漏 HDR Vivid / HDR10+ / 多音轨。探测读取上限是 ffprobe 的 probesize，不是读取整个文件；100GB 电影也不需要按文件大小同比放大。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><h3>重命名模板</h3><p>原地重命名和目录整理各有一套独立模板。方括号 <code>[...]</code> 是可选段；用 <code>{season:02d}</code> 补零。</p></div></div>
+        <div class="template-block">
+          <h4>原地重命名模板</h4>
+          <p class="hint">只改文件名/已有文件夹名，不移动文件、不创建 Season 子目录。</p>
+          <label class="field"><span>电影文件</span><textarea id="set-movie-template" rows="2"></textarea></label>
+          <label class="field"><span>剧集文件</span><textarea id="set-tv-template" rows="2"></textarea></label>
+          <div class="row-2">
+            <label class="field"><span>电影文件夹（可选）</span><textarea id="set-movie-folder-template" rows="2"></textarea></label>
+            <label class="field"><span>剧集文件夹（预留）</span><textarea id="set-tv-folder-template" rows="2"></textarea></label>
+          </div>
+          <div class="template-sample" id="sample-inplace"></div>
+        </div>
+
+        <div class="template-block">
+          <h4>目录整理模式模板</h4>
+          <p class="hint">按电影/剧集文件夹模板创建目录，再移动文件；剧集会自动加一季目录。预览会显示目标路径。</p>
+          <label class="field"><span>电影文件</span><textarea id="set-org-movie-template" rows="2"></textarea></label>
+          <label class="field"><span>剧集文件</span><textarea id="set-org-tv-template" rows="2"></textarea></label>
+          <div class="row-2">
+            <label class="field"><span>电影文件夹</span><textarea id="set-org-movie-folder-template" rows="2"></textarea></label>
+            <label class="field"><span>剧集文件夹</span><textarea id="set-org-tv-folder-template" rows="2"></textarea></label>
+          </div>
+          <label class="field"><span>季文件夹</span><textarea id="set-org-season-folder-template" rows="2"></textarea></label>
+          <div class="template-sample" id="sample-organize"></div>
+        </div>
+
+        <div class="field-library">
+          <div class="card-head"><div><h4>可用字段</h4><p>点字段插入到最近编辑的模板。右侧是演示值，实际值来自 TMDB / ffprobe。</p></div></div>
+          <div id="field-library"></div>
+          <p class="hint">演示包含 WEB-DL / Netflix / 发布组；实际默认命名仍不自动使用这些字段，只有手动覆盖平台后才会有值。</p>
+        </div>
+        <div class="check-row">
+          <label class="check"><input type="checkbox" id="set-folders"> <span>同时重命名电影文件夹</span></label>
+          <label class="check"><input type="checkbox" id="set-tmdb-tag"> <span>文件名带 tmdb-id</span></label>
+          <label class="check"><input type="checkbox" id="set-org-categories"> <span>目录整理按 电影/剧集 + 类型二级分类</span></label>
+          <label class="check"><input type="checkbox" id="set-dry"> <span>生成计划后自动预览</span></label>
+          <label class="check"><input type="checkbox" id="set-probe"> <span>扫描时探测媒体</span></label>
+        </div>
+      </div>
+
+      <div class="settings-actions">
+        <button class="btn primary" id="btn-save-settings">保存设置</button>
+        <button class="btn tiny ghost" id="btn-clear-cache">清空探测缓存</button>
+        <span class="hint">保存后对新任务生效，进行中的扫描使用启动时的配置。</span>
+      </div>
+    </section>
+
+  <dialog id="path-picker-modal" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head">
+      <div><div class="eyebrow">SOURCE BROWSER</div><h2 id="path-picker-title">选择目录</h2></div>
+      <div class="badge-row"><span class="badge web">CD2 网盘目录</span></div>
+    </div>
+    <div class="modal-body">
+      <p class="hint" id="path-picker-hint">从 CD2 网盘目录逐级浏览；选中后映射到 CD2 本地挂载用于扫描。</p>
+      <div class="inline-actions">
+        <button class="btn tiny ghost" id="btn-path-parent">上级</button>
+        <button class="btn tiny ghost" id="btn-path-add-current">选择当前目录</button>
+        <span class="hint" id="path-picker-path">/cloud</span>
+      </div>
+      <div class="cd2-dir-list" id="path-picker-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="btn-path-cancel">取消</button>
+      <button class="btn primary" id="btn-path-confirm">添加所选目录</button>
+    </div>
+  </dialog>
+  </main>
+
+  <!-- ============================ match modal ============================ -->
+  <dialog id="match-modal" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">TMDB MATCH <span id="match-scope" class="badge">单文件</span></div>
+        <h2 id="match-title">匹配 TMDB</h2>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="match-search">
+        <input class="input short" id="match-tmdb-id" type="number" min="1" placeholder="TMDB ID">
+        <button class="btn tiny ghost" id="btn-match-id">按 TMDB ID 匹配</button>
+      </div>
+      <div class="match-search">
+        <input class="input" id="match-query" placeholder="片名 / 原名">
+        <select id="match-type" class="input short"><option value="movie">电影</option><option value="tv">剧集</option></select>
+        <input class="input short" id="match-year" type="number" placeholder="年份">
+        <button class="btn primary" id="btn-match-search">搜索</button>
+      </div>
+      <div class="row-3">
+        <label class="field"><span>季</span><input type="number" id="match-season" min="0"></label>
+        <label class="field"><span>集</span><input type="number" id="match-episode" min="0"></label>
+        <label class="field"><span>标题覆盖</span><input id="match-title-override" placeholder="留空用 TMDB 标题"></label>
+      </div>
+      <div class="manual-fields">
+        <div class="manual-title">手动补全必要字段 <span>留空使用自动识别</span></div>
+        <div class="row-3">
+          <label class="field"><span>片源</span><select id="match-source">
+            <option value="">自动</option><option>BluRay Remux</option><option>BluRay</option>
+            <option>WEB-DL</option><option>WEBRip</option><option>HDTV</option>
+            <option>HDRip</option><option>DVDRip</option><option>Remux</option>
+          </select></label>
+          <label class="field"><span>分辨率</span><select id="match-resolution">
+            <option value="">自动</option><option>480p</option><option>720p</option>
+            <option>1080p</option><option>2160p</option><option>4320p</option>
+          </select></label>
+          <label class="field"><span>视频编码</span><select id="match-codec">
+            <option value="">自动</option><option>H.264</option><option>H.265</option>
+            <option>AV1</option><option>VP9</option><option>MPEG-2</option><option>VC-1</option><option>AVS3</option>
+          </select></label>
+        </div>
+        <div class="row-3">
+          <label class="field"><span>HDR</span><select id="match-hdr">
+            <option value="">自动</option><option>SDR</option><option>HDR10</option>
+            <option>HDR10+</option><option>HLG</option><option>DV P5</option>
+            <option>DV P8.HDR10</option><option>DV P7.HDR10</option><option>HDR Vivid</option>
+          </select></label>
+          <label class="field"><span>色深</span><select id="match-bit-depth">
+            <option value="">自动</option><option>8bit</option><option>10bit</option><option>12bit</option>
+          </select></label>
+          <label class="field"><span>帧率</span><select id="match-fps">
+            <option value="">自动</option><option>24fps</option><option>25fps</option>
+            <option>30fps</option><option>50fps</option><option>60fps</option><option>120fps</option>
+          </select></label>
+        </div>
+        <label class="field"><span>音频</span><input id="match-audio" placeholder="自动；例如 DDP5.1 / AAC2.0 / TrueHD7.1.Atmos"></label>
+      </div>
+      <div id="match-results" class="match-results"></div>
+      <div id="match-selected" class="match-selected hidden"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="btn-match-clear">清除匹配</button>
+      <button class="btn primary" id="btn-match-save">使用此匹配</button>
+    </div>
+  </dialog>
+
+  <!-- ============================ plan modal ============================ -->
+  <dialog id="plan-modal" class="modal wide">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">RENAME PREVIEW</div>
+        <h2>改名预览</h2>
+      </div>
+      <div class="chips" id="plan-chips"></div>
+    </div>
+    <div class="modal-body">
+      <div id="plan-warnings"></div>
+      <div class="table-wrap plan-table-wrap">
+        <table class="plan-table">
+          <thead><tr><th>类型</th><th>当前</th><th>改为</th><th>状态</th></tr></thead>
+          <tbody id="plan-body"></tbody>
+        </table>
+      </div>
+      <div id="apply-results"></div>
+    </div>
+    <div class="modal-foot plan-foot">
+      <label class="check confirm-check"><input type="checkbox" id="plan-confirm"> <span>我已确认，只改名称、不移动文件</span></label>
+      <div class="foot-actions">
+        <button class="btn ghost" id="btn-dry-run">预览（不改盘）</button>
+        <button class="btn danger" id="btn-apply">执行改名</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ============================ media modal ============================ -->
+  <dialog id="failure-modal" class="modal wide">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head"><div><div class="eyebrow">VALIDATION</div><h2 id="failure-title">缺少必要字段</h2></div></div>
+    <div class="modal-body"><div id="failure-list" class="failure-list"></div></div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="btn-failure-close">关闭</button>
+      <button class="btn primary" id="btn-failure-download">下载失败 TXT</button>
+    </div>
+  </dialog>
+
+  <dialog id="media-modal" class="modal wide">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">MEDIA INFO</div>
+        <h2 id="media-title">媒体信息</h2>
+      </div>
+      <button class="btn tiny ghost" id="btn-media-log">探测日志</button>
+    </div>
+    <div class="modal-body" id="media-body"></div>
+  </dialog>
+
+  <dialog id="log-modal" class="modal wide">
+    <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
+    <div class="modal-head"><div><div class="eyebrow">ACTIVITY LOG</div><h2 id="log-title">关键日志</h2></div></div>
+    <div class="modal-body"><pre id="log-content" class="log-content"></pre></div>
+    <div class="modal-foot"><button class="btn ghost" id="btn-log-close">关闭</button></div>
+  </dialog>
+
+  <dialog id="confirm-modal" class="modal confirm-modal">
+    <div class="modal-head"><div><div class="eyebrow">CONFIRM</div><h2 id="confirm-title">确认操作</h2></div></div>
+    <div class="modal-body"><p id="confirm-message" class="confirm-message"></p></div>
+    <div class="modal-foot"><span class="muted confirm-hint">Esc 取消 · Enter 确认</span><div class="foot-actions"><button class="btn ghost" id="btn-confirm-cancel">取消</button><button class="btn primary" id="btn-confirm-ok">确定</button></div></div>
+  </dialog>
+
+  <div id="toast" class="toast"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

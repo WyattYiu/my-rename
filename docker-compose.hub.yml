@@ -1,0 +1,44 @@
+# =============================================================================
+# my-rename —— 直接拉取 Docker Hub 镜像（不构建）
+#
+# 适用：NAS 上已经运行 CD2；扫描/探测/改名通过 CD2 API，无需本地挂载
+# 访问：http://NAS_IP:8099
+#
+#   docker compose -f docker-compose.hub.yml pull
+#   docker compose -f docker-compose.hub.yml up -d --no-build
+# =============================================================================
+
+services:
+  my-rename:
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.17}
+    container_name: my-rename
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # host 网络：容器直接监听宿主 8099；host 模式不能再写 ports。
+    network_mode: host
+    expose:
+      - "${PORT:-8099}"
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "${PORT:-8099}"
+      # host 网络下 CD2 就在本机；远程 CD2 可用 CD2_URL 覆盖。
+      CD2_URL: ${CD2_URL:-http://127.0.0.1:19798}
+      PUID: "1000"
+      PGID: "10"
+      UMASK: "002"
+      # WEB_USERNAME: "admin"
+      # WEB_PASSWORD: "换成你的强密码"
+      # TMDB_TOKEN: ""
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "1"

@@ -1,0 +1,64 @@
+# =============================================================================
+# my-rename —— 已有 CloudDrive2 的部署方式（推荐）
+#
+# 适用：NAS 上已经运行 CD2；扫描/探测/改名通过 CD2 API，无需本地挂载
+# 访问：http://NAS_IP:8099
+#
+# 部署（拉取已发布镜像）：
+#   docker compose pull && docker compose up -d
+# 或从源码构建：
+#   docker compose up -d --build
+#
+# 说明：只挂载 CD2 的 FUSE 目录，不启动 CD2 本体。CD2 的 115 账号、挂载点、
+#       缓存策略仍在 CD2 自己的 Web 控制台（http://NAS_IP:19798）管理。
+# =============================================================================
+
+services:
+  my-rename:
+    build: .
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.17}
+    container_name: my-rename
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # host 网络：容器直接监听宿主 8099。host 模式不能再写 ports 映射，
+    # 否则 docker compose 会报 "Port mapping is incompatible with network_mode: host"。
+    network_mode: host
+    expose:
+      - "${PORT:-8099}"
+
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "${PORT:-8099}"
+      # host 网络下 CD2 就在本机；远程 CD2 可用 CD2_URL 覆盖。
+      CD2_URL: ${CD2_URL:-http://127.0.0.1:19798}
+      # 与 CD2 挂载出来的文件属主保持一致，否则可能只能读、不能改名。
+      # 绿联 NAS 实测管理员账号为 1000:10；用 `id` 查看自己的。
+      PUID: "1000"
+      PGID: "10"
+      UMASK: "002"
+
+      # 可选：Web 登录（强烈建议在局域网外/反代时开启）
+      # WEB_USERNAME: "admin"
+      # WEB_PASSWORD: "换成你的强密码"
+
+      # 可选：首次启动时从环境变量注入 TMDB Token（之后也可在网页里改）
+      # TMDB_TOKEN: ""
+
+    volumes:
+      # 配置、SQLite 历史、探测缓存；必须备份
+      - ./data:/data
+
+      # 不需要挂载 CD2 的 CloudNAS；扫描/探测/改名全部走 CD2 API。
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "1"

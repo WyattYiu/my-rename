@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+tests/
+docs/
+*.md
+!README.md
+docker-compose*.yml
+.env
+.env.*
+.git/
+.DS_Store
