@@ -244,72 +244,92 @@ def _render_path_parts(template: str, context: dict) -> list[str]:
     return parts
 
 
+_EUROPE_COUNTRIES = {
+    "AD", "AL", "AT", "BA", "BE", "BG", "BY", "CH", "CY", "CZ", "DE", "DK",
+    "EE", "ES", "FI", "FR", "GB", "GR", "HR", "HU", "IE", "IS", "IT", "LI",
+    "LT", "LU", "LV", "MC", "MD", "ME", "MK", "MT", "NL", "NO", "PL", "PT",
+    "RO", "RS", "RU", "SE", "SI", "SK", "SM", "UA", "VA",
+}
+_WESTERN_COUNTRIES = {"US", "CA", "AU", "NZ"} | _EUROPE_COUNTRIES
+_LANGUAGE_COUNTRY = {
+    "zh": "CN", "cn": "HK", "ko": "KR", "ja": "JP", "en": "US", "th": "TH",
+    "fr": "FR", "de": "DE", "es": "ES", "it": "IT", "pt": "PT", "ru": "RU",
+    "nl": "NL", "sv": "SE", "da": "DK", "no": "NO", "fi": "FI", "pl": "PL",
+    "cs": "CZ", "el": "GR",
+}
+
+
+def _country_list(values) -> list[str]:
+    result: list[str] = []
+    for item in values or []:
+        code = str(item).strip().upper()
+        if code and code not in result:
+            result.append(code)
+    return result
+
+
 def _category_parts(context: dict, media_type: str) -> list[str]:
-    """Return the requested first/second-level organize categories."""
+    """Return the requested first/second-level organize categories.
+
+    ``origin_country`` 的顺序视为 TMDB 的主次顺序（第一个为主产国），因此
+    按顺序取第一个可识别的国家，而不是把 origin 与 production 合并后按固定
+    优先级判断。production_countries 只在 origin_country 缺失时兜底。
+    """
     genre_text = " ".join(str(item) for item in (context.get("genres") or [])).casefold()
     animation = "动画" in genre_text or "animation" in genre_text or "anime" in genre_text
-    origin = [
-        str(item).upper() for item in (context.get("origin_country") or []) if item
-    ]
-    production = [
-        str(item).upper() for item in (context.get("production_countries") or []) if item
-    ]
-    countries = list(dict.fromkeys(origin + production))
-    language = str(context.get("original_language") or "").lower()
-    if not countries:
-        fallback = {"zh": "CN", "ko": "KR", "ja": "JP", "en": "US", "th": "TH"}.get(language, "")
-        countries = [fallback] if fallback else []
+    origin = _country_list(context.get("origin_country"))
+    production = _country_list(context.get("production_countries"))
+    language = str(context.get("original_language") or "").strip().lower()
 
-    def has(*codes: str) -> bool:
-        return any(code in countries for code in codes)
+    all_countries = origin + [code for code in production if code not in origin]
+    if not all_countries:
+        fallback = _LANGUAGE_COUNTRY.get(language, "")
+        if fallback:
+            all_countries = [fallback]
 
-    def has_cn() -> bool:
-        # origin_country 优先：US + CN 合拍片的 production_countries 常带 CN，
-        # 但 origin 是 US，不应因此归到国产片。origin 缺失时才看 production。
-        if not origin:
-            return has("CN")
-        return "CN" in origin
+    source = origin or production or all_countries
+    # 粤语（TMDB 的 cn）港产片即使 origin 写成 CN/US，也应归到港台；
+    # 普通话（zh）的合拍片仍按主 origin 判断，避免把《让子弹飞》这类
+    # 内地电影因为 production 含 HK 而误判成港台。
+    cantonese_hk_tw = (
+        language == "cn"
+        and any(code in all_countries for code in ("HK", "TW"))
+        and not any(code in origin for code in ("KR", "JP", "HK", "TW"))
+    )
 
     if media_type == "tv":
         top = "剧集"
-        if animation:
-            sub = "动画剧"
-        elif has("KR"):
-            sub = "韩剧"
-        elif has("JP"):
-            sub = "日剧"
-        elif has("HK", "TW"):
-            sub = "港台剧"
-        elif has_cn():
-            sub = "国产剧"
-        elif has("US", "GB", "CA", "AU", "NZ"):
-            sub = "美剧"
-        elif has("TH"):
-            sub = "泰剧"
-        else:
-            sub = "其他剧"
+        labels = {
+            "KR": "韩剧", "JP": "日剧", "HK": "港台剧", "TW": "港台剧",
+            "CN": "国产剧", "TH": "泰剧",
+        }
+        western_label = "美剧"
+        other_label = "其他剧"
+        animation_label = "动画剧"
     else:
         top = "电影"
-        if animation:
-            sub = "动画电影"
-        elif has("KR"):
-            sub = "韩国电影"
-        elif has("JP"):
-            sub = "日本电影"
-        elif has("HK", "TW"):
-            sub = "港台电影"
-        elif has_cn():
-            sub = "国产电影"
-        elif has("US", "GB", "CA", "AU", "NZ"):
-            sub = "欧美电影"
-        elif has("IN"):
-            sub = "印度电影"
-        elif has("TH"):
-            sub = "泰国电影"
-        else:
-            sub = "其他电影"
-    return [top, sub]
+        labels = {
+            "KR": "韩国电影", "JP": "日本电影", "HK": "港台电影", "TW": "港台电影",
+            "CN": "国产电影", "IN": "印度电影", "TH": "泰国电影",
+        }
+        western_label = "欧美电影"
+        other_label = "其他电影"
+        animation_label = "动画电影"
 
+    if animation:
+        sub = animation_label
+    elif cantonese_hk_tw:
+        sub = labels["HK"]
+    else:
+        sub = ""
+        for code in source:
+            if code in labels:
+                sub = labels[code]
+                break
+            if code in _WESTERN_COUNTRIES:
+                sub = western_label
+                break
+    return [top, sub or other_label]
 
 def _organize_target_dir(
     root_path: str,

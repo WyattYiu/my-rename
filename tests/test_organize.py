@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.config import Settings
 from app.db import Database
 from app.renamer import apply_plan, build_plan, undo_batch
@@ -134,22 +136,115 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
     assert Path(organize["target"]).parent != second.parent
 
 
-def test_category_levels_from_tmdb_metadata():
+@pytest.mark.parametrize(
+    ("context", "media_type", "expected"),
+    [
+        # 基本国家/地区
+        ({"origin_country": ["US"]}, "movie", ["电影", "欧美电影"]),
+        ({"origin_country": ["GB"]}, "movie", ["电影", "欧美电影"]),
+        ({"origin_country": ["FR"]}, "movie", ["电影", "欧美电影"]),
+        ({"origin_country": ["DE"]}, "movie", ["电影", "欧美电影"]),
+        ({"origin_country": ["KR"]}, "movie", ["电影", "韩国电影"]),
+        ({"origin_country": ["JP"]}, "movie", ["电影", "日本电影"]),
+        ({"origin_country": ["HK"]}, "movie", ["电影", "港台电影"]),
+        ({"origin_country": ["TW"]}, "movie", ["电影", "港台电影"]),
+        ({"origin_country": ["CN"]}, "movie", ["电影", "国产电影"]),
+        ({"origin_country": ["IN"]}, "movie", ["电影", "印度电影"]),
+        ({"origin_country": ["TH"]}, "movie", ["电影", "泰国电影"]),
+        ({"origin_country": ["SG"]}, "movie", ["电影", "其他电影"]),
+        # 动画优先
+        ({"genres": ["动画"], "origin_country": ["CN"]}, "movie", ["电影", "动画电影"]),
+        ({"genres": ["Animation"], "origin_country": ["JP"]}, "movie", ["电影", "动画电影"]),
+        ({"genres": ["动画"], "origin_country": ["CN"]}, "tv", ["剧集", "动画剧"]),
+        # 合拍片：origin 为主，production 不能把美国片拉成国产
+        (
+            {"origin_country": ["US"], "production_countries": ["CN", "US"]},
+            "movie", ["电影", "欧美电影"],
+        ),
+        (
+            {"origin_country": ["US"], "production_countries": ["HK", "US"],
+             "original_language": "en"},
+            "movie", ["电影", "欧美电影"],
+        ),
+        (
+            {"origin_country": ["CN"], "production_countries": ["CN", "HK"],
+             "original_language": "zh"},
+            "movie", ["电影", "国产电影"],
+        ),
+        # 粤语港产片：即使 origin 写成 CN/US，也归港台
+        (
+            {"origin_country": ["CN"], "production_countries": ["HK"],
+             "original_language": "cn"},
+            "movie", ["电影", "港台电影"],
+        ),
+        (
+            {"origin_country": ["US"], "production_countries": ["HK"],
+             "original_language": "cn"},
+            "movie", ["电影", "港台电影"],
+        ),
+        (
+            {"origin_country": ["CN"], "production_countries": ["TW"],
+             "original_language": "cn"},
+            "movie", ["电影", "港台电影"],
+        ),
+        # 多 origin 按 TMDB 顺序：第一个为主产国
+        ({"origin_country": ["HK", "CN"]}, "movie", ["电影", "港台电影"]),
+        ({"origin_country": ["CN", "HK"]}, "movie", ["电影", "国产电影"]),
+        ({"origin_country": ["HK", "TW"]}, "movie", ["电影", "港台电影"]),
+        (
+            {"origin_country": ["TW"], "production_countries": ["CN", "HK", "TW", "US"]},
+            "movie", ["电影", "港台电影"],
+        ),
+        ({"origin_country": ["HK"], "production_countries": ["US"]}, "movie", ["电影", "港台电影"]),
+        # origin 缺失时才使用 production
+        ({"production_countries": ["CN"]}, "movie", ["电影", "国产电影"]),
+        ({"production_countries": ["HK"]}, "movie", ["电影", "港台电影"]),
+        (
+            {"production_countries": ["CN", "HK"], "original_language": "zh"},
+            "movie", ["电影", "国产电影"],
+        ),
+        (
+            {"production_countries": ["CN", "HK"], "original_language": "cn"},
+            "movie", ["电影", "港台电影"],
+        ),
+        # 国家缺失时按 original_language 兜底
+        ({"original_language": "zh"}, "movie", ["电影", "国产电影"]),
+        ({"original_language": "cn"}, "movie", ["电影", "港台电影"]),
+        ({"original_language": "en"}, "movie", ["电影", "欧美电影"]),
+        ({"original_language": "fr"}, "movie", ["电影", "欧美电影"]),
+        ({"original_language": "ko"}, "movie", ["电影", "韩国电影"]),
+        ({"original_language": "ja"}, "movie", ["电影", "日本电影"]),
+        ({"original_language": "th"}, "movie", ["电影", "泰国电影"]),
+        ({}, "movie", ["电影", "其他电影"]),
+        # 剧集
+        ({"origin_country": ["US"]}, "tv", ["剧集", "美剧"]),
+        ({"origin_country": ["GB"]}, "tv", ["剧集", "美剧"]),
+        ({"origin_country": ["FR"]}, "tv", ["剧集", "美剧"]),
+        ({"origin_country": ["KR"]}, "tv", ["剧集", "韩剧"]),
+        ({"origin_country": ["JP"]}, "tv", ["剧集", "日剧"]),
+        ({"origin_country": ["HK"]}, "tv", ["剧集", "港台剧"]),
+        ({"origin_country": ["TW"]}, "tv", ["剧集", "港台剧"]),
+        ({"origin_country": ["CN"]}, "tv", ["剧集", "国产剧"]),
+        ({"origin_country": ["TH"]}, "tv", ["剧集", "泰剧"]),
+        ({"origin_country": ["IN"]}, "tv", ["剧集", "其他剧"]),
+        (
+            {"origin_country": ["CN"], "production_countries": ["HK"],
+             "original_language": "cn"},
+            "tv", ["剧集", "港台剧"],
+        ),
+        (
+            {"origin_country": ["CN"], "production_countries": ["CN", "HK"],
+             "original_language": "zh"},
+            "tv", ["剧集", "国产剧"],
+        ),
+        (
+            {"origin_country": ["US"], "production_countries": ["HK", "US"],
+             "original_language": "en"},
+            "tv", ["剧集", "美剧"],
+        ),
+        ({"original_language": "zh"}, "tv", ["剧集", "国产剧"]),
+    ],
+)
+def test_category_matrix(context, media_type, expected):
     from app.renamer import _category_parts
-    assert _category_parts({"genres": ["动画"], "origin_country": ["CN"]}, "movie") == ["电影", "动画电影"]
-    assert _category_parts({"origin_country": ["KR"]}, "tv") == ["剧集", "韩剧"]
-    assert _category_parts({"origin_country": ["US"]}, "tv") == ["剧集", "美剧"]
-    # 合拍片的 production_countries 里有 CN，但 origin_country 是 US，应归为欧美电影
-    assert _category_parts(
-        {"origin_country": ["US"], "production_countries": ["CN", "US"]}, "movie"
-    ) == ["电影", "欧美电影"]
-    # 没有 origin_country 时才退回 production_countries
-    assert _category_parts({"production_countries": ["CN"]}, "movie") == ["电影", "国产电影"]
-    # 港台合拍片：origin 可能写 CN，但 production 有 HK / TW，应优先归到港台
-    assert _category_parts({"origin_country": ["CN"], "production_countries": ["HK"]}, "movie") == ["电影", "港台电影"]
-    assert _category_parts({"origin_country": ["CN"], "production_countries": ["TW"]}, "movie") == ["电影", "港台电影"]
-    assert _category_parts({"origin_country": ["US"], "production_countries": ["TW"]}, "movie") == ["电影", "港台电影"]
-    assert _category_parts({"origin_country": ["CN"], "production_countries": ["HK"]}, "tv") == ["剧集", "港台剧"]
-    # 国产片 origin 是 CN 时，即使 production 有 US，也仍然归国产
-    assert _category_parts({"origin_country": ["CN"], "production_countries": ["US"]}, "movie") == ["电影", "国产电影"]
-    assert _category_parts({}, "movie") == ["电影", "其他电影"]
+    assert _category_parts(context, media_type) == expected

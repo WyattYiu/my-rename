@@ -343,6 +343,25 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
 
 分类来自 TMDB 的 `genres`、`origin_country`、`production_countries`、`original_language`，可在设置里关闭二级分类。
 
+判定规则：
+
+1. `genres` 含「动画 / Animation / Anime」时优先归到动画分类；
+2. 以 `origin_country` 的顺序为准，第一个能识别的国家决定分类（TMDB 通常把主产国放在最前）；
+3. `production_countries` 只在 `origin_country` 缺失时兜底，避免把 `US + CN` 合拍片因为 production 含 CN 而误判成国产；
+4. 例外：粤语片（`original_language = cn`）且 production 含 HK / TW 时归到港台，覆盖 origin 写成 CN / US 的港产片；
+5. 国家和语言都缺失时按 `original_language` 兜底，无法识别则归入「其他」。
+
+例如：
+
+```text
+黑衣人（origin US, production CN,US）        → 欧美电影
+无间道风云（origin US, production HK,US）    → 欧美电影
+让子弹飞（origin CN, production CN,HK, zh）  → 国产电影
+叶问（origin HK,CN, cn）                     → 港台电影
+霸王别姬（origin CN,HK, zh）                 → 国产电影
+卧虎藏龙（origin HK,TW, zh）                 → 港台电影
+```
+
 ---
 
 ## 媒体探测说明
