@@ -254,15 +254,21 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     production = [
         str(item).upper() for item in (context.get("production_countries") or []) if item
     ]
-    # 优先使用 TMDB origin_country：合拍片的 production_countries 常包含
-    # 多个国家（例如 US + CN），把 CN 混进来会把美国片误判成国产片。
-    countries = origin or production
+    countries = list(dict.fromkeys(origin + production))
     language = str(context.get("original_language") or "").lower()
     if not countries:
-        countries = [{"zh": "CN", "ko": "KR", "ja": "JP", "en": "US", "th": "TH"}.get(language, "")]
+        fallback = {"zh": "CN", "ko": "KR", "ja": "JP", "en": "US", "th": "TH"}.get(language, "")
+        countries = [fallback] if fallback else []
 
     def has(*codes: str) -> bool:
         return any(code in countries for code in codes)
+
+    def has_cn() -> bool:
+        # origin_country 优先：US + CN 合拍片的 production_countries 常带 CN，
+        # 但 origin 是 US，不应因此归到国产片。origin 缺失时才看 production。
+        if not origin:
+            return has("CN")
+        return "CN" in origin
 
     if media_type == "tv":
         top = "剧集"
@@ -274,7 +280,7 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
             sub = "日剧"
         elif has("HK", "TW"):
             sub = "港台剧"
-        elif has("CN"):
+        elif has_cn():
             sub = "国产剧"
         elif has("US", "GB", "CA", "AU", "NZ"):
             sub = "美剧"
@@ -292,7 +298,7 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
             sub = "日本电影"
         elif has("HK", "TW"):
             sub = "港台电影"
-        elif has("CN"):
+        elif has_cn():
             sub = "国产电影"
         elif has("US", "GB", "CA", "AU", "NZ"):
             sub = "欧美电影"

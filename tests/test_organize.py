@@ -145,4 +145,11 @@ def test_category_levels_from_tmdb_metadata():
     ) == ["电影", "欧美电影"]
     # 没有 origin_country 时才退回 production_countries
     assert _category_parts({"production_countries": ["CN"]}, "movie") == ["电影", "国产电影"]
+    # 港台合拍片：origin 可能写 CN，但 production 有 HK / TW，应优先归到港台
+    assert _category_parts({"origin_country": ["CN"], "production_countries": ["HK"]}, "movie") == ["电影", "港台电影"]
+    assert _category_parts({"origin_country": ["CN"], "production_countries": ["TW"]}, "movie") == ["电影", "港台电影"]
+    assert _category_parts({"origin_country": ["US"], "production_countries": ["TW"]}, "movie") == ["电影", "港台电影"]
+    assert _category_parts({"origin_country": ["CN"], "production_countries": ["HK"]}, "tv") == ["剧集", "港台剧"]
+    # 国产片 origin 是 CN 时，即使 production 有 US，也仍然归国产
+    assert _category_parts({"origin_country": ["CN"], "production_countries": ["US"]}, "movie") == ["电影", "国产电影"]
     assert _category_parts({}, "movie") == ["电影", "其他电影"]
