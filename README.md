@@ -135,7 +135,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:0.3.17
+wyattyiu/my-rename:0.3.18
 wyattyiu/my-rename:latest
 ```
 
