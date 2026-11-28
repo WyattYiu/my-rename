@@ -59,24 +59,75 @@ CD2 gRPC
 
 ---
 
-## 部署方式一：Docker Compose（推荐）
+## 部署方式一：docker-compose.yml（推荐）
 
-本方式使用仓库内的 Docker Compose 文件启动容器，不是 `docker run` 命令。需要 Docker Engine 与 Compose v2（命令为 `docker compose`，不是旧的 `docker-compose`）。
+使用仓库根目录的 `docker-compose.yml` 构建并启动容器。需要 Docker Engine 与 Compose v2（命令为 `docker compose`，不是旧的 `docker-compose`）。
 
 ### 环境要求
 
 - 已有并运行中的 CloudDrive2（115 / 123 网盘已挂载到 CD2）
 - Docker + Docker Compose
-- Linux / NAS（绿联 UGOS、群晖等）；**使用 `network_mode: host`，macOS / Windows 的 Docker Desktop 不支持 host 网络，请改用本地运行**
+- Linux / NAS（绿联 UGOS、群晖等）；默认使用 `network_mode: host`
 - 宿主端口 `8099` 空闲
 
-### 方式 A：拉取已发布镜像（Docker Compose）
+### 启动
 
 ```bash
 git clone https://github.com/WyattYiu/my-rename.git
 cd my-rename
 cp .env.example .env
 # 按需修改 .env：PUID / PGID、WEB_PASSWORD、TMDB_TOKEN、CD2_URL
+docker compose up -d --build
+docker compose ps
+```
+
+打开 `http://NAS_IP:8099`。
+
+### docker-compose.yml 示例
+
+仓库里的 `docker-compose.yml` 可以精简成下面这样：
+
+```yaml
+services:
+  my-rename:
+    build: .
+    image: wyattyiu/my-rename:latest
+    container_name: my-rename
+    restart: unless-stopped
+    # host 网络：容器直接监听宿主 8099
+    network_mode: host
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "8099"
+      CD2_URL: http://127.0.0.1:19798
+      PUID: "1000"
+      PGID: "10"
+      UMASK: "002"
+    volumes:
+      - ./data:/data
+      # 可选：挂载 CD2 的 CloudNAS 目录，启用本地 MediaInfo / NFO / 海报处理
+      # - /volume1/docker/cd2/CloudNAS:/cloud:rslave
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "1"
+```
+
+关键点：
+
+- `build: .`：使用当前仓库构建镜像；`image:` 同时给构建结果打标签；
+- `network_mode: host` 与 `ports` **不能同时使用**，否则 Docker 会报
+  `Port mapping is incompatible with network_mode: host`。host 网络下容器直接占用宿主 `8099`，不需要 `ports`；
+- 如果必须使用 `ports: ["8099:8099"]`，请删除 `network_mode: host`，并改用桥接网络；此时 `CD2_URL` 需要指向宿主机（Linux 用宿主机 IP，macOS / Windows 可用 `host.docker.internal`）；
+- `./data:/data` 必须保留，配置、数据库、历史都在里面；
+- 挂载 CloudNAS 是可选项。不挂载时扫描、探测、改名全部走 CD2 API；挂载后可启用本地 MediaInfo、NFO / 海报等处理。
+
+### 可选：直接使用已发布镜像
+
+不想本地构建时，可以用 `docker-compose.hub.yml` 拉取已发布镜像：
+
+```bash
 docker compose -f docker-compose.hub.yml pull
 docker compose -f docker-compose.hub.yml up -d
 ```
@@ -88,20 +139,16 @@ wyattyiu/my-rename:0.3.17
 wyattyiu/my-rename:latest
 ```
 
-打开 `http://NAS_IP:8099`。
+### 更新
 
-### 方式 B：从源码构建（Docker Compose）
+源码构建方式：
 
 ```bash
-git clone https://github.com/WyattYiu/my-rename.git
-cd my-rename
-cp .env.example .env
+git pull
 docker compose up -d --build
 ```
 
-`docker-compose.yml` 会本地构建并打上 `wyattyiu/my-rename:0.3.17` 标签。
-
-### 更新
+镜像方式：
 
 ```bash
 docker compose -f docker-compose.hub.yml pull

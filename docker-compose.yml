@@ -49,6 +49,8 @@ services:
       - ./data:/data
 
       # 不需要挂载 CD2 的 CloudNAS；扫描/探测/改名全部走 CD2 API。
+      # 可选：挂载 CloudNAS 后启用本地 MediaInfo / NFO / 海报处理
+      # - /volume1/docker/cd2/CloudNAS:/cloud:rslave
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/healthz"]
