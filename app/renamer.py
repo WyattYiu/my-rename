@@ -248,14 +248,15 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     """Return the requested first/second-level organize categories."""
     genre_text = " ".join(str(item) for item in (context.get("genres") or [])).casefold()
     animation = "动画" in genre_text or "animation" in genre_text or "anime" in genre_text
-    countries = [
-        str(item).upper()
-        for item in (
-            (context.get("origin_country") or [])
-            + (context.get("production_countries") or [])
-        )
-        if item
+    origin = [
+        str(item).upper() for item in (context.get("origin_country") or []) if item
     ]
+    production = [
+        str(item).upper() for item in (context.get("production_countries") or []) if item
+    ]
+    # 优先使用 TMDB origin_country：合拍片的 production_countries 常包含
+    # 多个国家（例如 US + CN），把 CN 混进来会把美国片误判成国产片。
+    countries = origin or production
     language = str(context.get("original_language") or "").lower()
     if not countries:
         countries = [{"zh": "CN", "ko": "KR", "ja": "JP", "en": "US", "th": "TH"}.get(language, "")]

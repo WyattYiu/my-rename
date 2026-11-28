@@ -139,4 +139,10 @@ def test_category_levels_from_tmdb_metadata():
     assert _category_parts({"genres": ["动画"], "origin_country": ["CN"]}, "movie") == ["电影", "动画电影"]
     assert _category_parts({"origin_country": ["KR"]}, "tv") == ["剧集", "韩剧"]
     assert _category_parts({"origin_country": ["US"]}, "tv") == ["剧集", "美剧"]
+    # 合拍片的 production_countries 里有 CN，但 origin_country 是 US，应归为欧美电影
+    assert _category_parts(
+        {"origin_country": ["US"], "production_countries": ["CN", "US"]}, "movie"
+    ) == ["电影", "欧美电影"]
+    # 没有 origin_country 时才退回 production_countries
+    assert _category_parts({"production_countries": ["CN"]}, "movie") == ["电影", "国产电影"]
     assert _category_parts({}, "movie") == ["电影", "其他电影"]
