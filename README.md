@@ -7,7 +7,7 @@ my-rename 面向「NAS 上已经跑着 CloudDrive2」的场景：扫描、探测
 - 后端：Python 3.12+ / FastAPI / SQLite
 - 探测：ffprobe + MediaInfo（本地探测）；CD2 远程探测走 ffprobe
 - 前端：原生 HTML / CSS / JS，无构建步骤
-- 部署：Docker（推荐）或本地 Python 直接运行
+- 部署：Docker Compose（推荐）或本地 Python 直接运行
 
 ---
 
@@ -59,7 +59,9 @@ CD2 gRPC
 
 ---
 
-## 部署方式一：Docker（推荐）
+## 部署方式一：Docker Compose（推荐）
+
+本方式使用仓库内的 Docker Compose 文件启动容器，不是 `docker run` 命令。需要 Docker Engine 与 Compose v2（命令为 `docker compose`，不是旧的 `docker-compose`）。
 
 ### 环境要求
 
@@ -68,7 +70,7 @@ CD2 gRPC
 - Linux / NAS（绿联 UGOS、群晖等）；**使用 `network_mode: host`，macOS / Windows 的 Docker Desktop 不支持 host 网络，请改用本地运行**
 - 宿主端口 `8099` 空闲
 
-### 直接拉取镜像
+### 方式 A：拉取已发布镜像（Docker Compose）
 
 ```bash
 git clone https://github.com/WyattYiu/my-rename.git
@@ -88,7 +90,7 @@ wyattyiu/my-rename:latest
 
 打开 `http://NAS_IP:8099`。
 
-### 从源码构建
+### 方式 B：从源码构建（Docker Compose）
 
 ```bash
 git clone https://github.com/WyattYiu/my-rename.git
