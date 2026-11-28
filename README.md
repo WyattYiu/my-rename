@@ -349,7 +349,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
 2. 以 `origin_country` 的顺序为准，第一个能识别的国家决定分类（TMDB 通常把主产国放在最前）；
 3. `production_countries` 只在 `origin_country` 缺失时兜底，避免把 `US + CN` 合拍片因为 production 含 CN 而误判成国产；
 4. 例外：粤语片（`original_language = cn`）且 production 含 HK / TW 时归到港台，覆盖 origin 写成 CN / US 的港产片；
-5. 国家和语言都缺失时按 `original_language` 兜底，无法识别则归入「其他」。
+5. 国家信息缺失时按 `original_language` 兜底，仍无法识别则归入「其他」。
 
 例如：
 
