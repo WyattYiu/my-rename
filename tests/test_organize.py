@@ -562,3 +562,35 @@ def test_cleanup_remote_dirs_removes_empty_chain(monkeypatch, tmp_path: Path):
         "/115open/Videos Old/电视剧/Show",
     ]
     assert removed == cleaned
+
+
+def test_group_requests_keeps_unmatched_files(tmp_path: Path):
+    """一集未匹配，整部剧都不允许自动整理（回归：未匹配文件曾被剔除）。"""
+    from app.jobs import collect_group_requests
+    from app.models import ParsedRelease, ScanItem, TMDBMatch
+
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+
+    items = []
+    for episode in (1, 2, 3):
+        path = root / f"Show.S01E{episode:02d}.mkv"
+        path.write_bytes(b"test")
+        release = ParsedRelease(title="Show", year=2024, media_type="tv",
+                                season=1, episode=episode)
+        match = TMDBMatch(tmdb_id=100, media_type="tv", title="Show", year=2024,
+                          score=1.0) if episode < 3 else None
+        items.append(ScanItem(path=str(path), name=path.name,
+                              release=release, match=match))
+
+    requests = collect_group_requests(items, None, "organize")
+    # 未匹配的那一集必须留在请求里，不能被悄悄剔除
+    assert len(requests) == 3
+    unmatched = [r for r in requests if not r.get("tmdb_id")]
+    assert len(unmatched) == 1
+
+    plan = build_plan(requests, settings, db, FakeProbe(), None)
+    files = plan["summary"]["files"]
+    assert files < len(requests), "有未匹配文件时整组必须判定为 incomplete"

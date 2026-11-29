@@ -291,3 +291,32 @@ def apply_group_override(request: dict, override: dict | None) -> dict:
         if value not in (None, ""):
             request[key] = value
     return request
+
+
+def collect_group_requests(
+    group_items: list, override: dict | None = None, mode: str = "inplace"
+) -> list[dict]:
+    """Build plan requests for one finished group (one show / movie dir).
+
+    Every file participates, including files whose TMDB match failed: a bare
+    request without tmdb_id makes build_plan mark the group incomplete, so
+    nothing is organized until the whole show is recognized and every file
+    has its required fields.
+    """
+    requests: list[dict] = []
+    for item in group_items:
+        if isinstance(item, dict):
+            requests.append(apply_group_override(dict(item), override))
+            continue
+        match = item.match
+        release = item.release
+        request = {
+            "path": item.path,
+            "mode": mode,
+            "tmdb_id": match.tmdb_id if match else None,
+            "media_type": match.media_type if match else None,
+            "season": release.season if release else None,
+            "episode": release.episode if release else None,
+        }
+        requests.append(apply_group_override(request, override))
+    return requests

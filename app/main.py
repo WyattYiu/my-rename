@@ -25,7 +25,7 @@ from .cd2_monitor import CD2Monitor, test_cd2
 from .cd2_grpc import close_all_channels, download_url, find_file, force_expire_dir_cache, list_subfiles
 from .config import Settings, SettingsError
 from .db import Database
-from .jobs import JobManager, apply_group_override, group_override
+from .jobs import JobManager, apply_group_override, collect_group_requests, group_override
 from .naming import parse_release_name
 from .probe import ProbeError, ProbeRunner
 from .probe import ffprobe as ff
@@ -755,24 +755,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             done_groups: set[str] = set()
 
             def group_requests(group_items, override=None):
-                requests = []
-                for item in group_items:
-                    if isinstance(item, dict):
-                        request = dict(item)
-                    else:
-                        match = item.match
-                        if match is None and not (override and override.get("tmdb_id")):
-                            continue
-                        request = {
-                            "path": item.path,
-                            "mode": mode,
-                            "tmdb_id": match.tmdb_id if match else None,
-                            "media_type": match.media_type if match else None,
-                            "season": item.release.season if item.release else None,
-                            "episode": item.release.episode if item.release else None,
-                        }
-                    requests.append(apply_group_override(request, override))
-                return requests
+                # All files participate (even unmatched ones): a group only
+                # organizes when every file is recognized and field-complete.
+                return collect_group_requests(group_items, override, mode)
 
             def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock):
                 job = job_holder.get("job")

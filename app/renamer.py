@@ -509,6 +509,8 @@ def _match_from_request(
 ) -> tuple[TMDBMatch | None, str]:
     tmdb_id = request.get("tmdb_id")
     requested_type = str(request.get("media_type") or "")
+    if tmdb is None:
+        return None, ""
     if tmdb_id:
         if not tmdb.enabled:
             return None, "未配置 TMDB Token"
