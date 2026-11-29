@@ -2035,7 +2035,7 @@
           <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}</div>
           <div class="file-name-line new ${same ? "same" : ""}"><span class="fl-label">新文件名：</span>${newName ? `<span class="copyable" data-copy="${esc(newName)}" data-copy-label="新文件名" title="点击复制新文件名">${esc(newName)}</span>` : `<span class="muted">需要 TMDB 匹配</span>`}</div>
           <div class="file-target-line"><span class="fl-label">新目录：</span>${newDir ? `<span class="copyable" data-copy="${esc(newDir)}" data-copy-label="新目录" title="点击复制新目录">${esc(newDir)}</span>` : `<span class="muted">待定</span>`}</div>
-          <div class="file-path-line"><span class="fl-label">原目录：</span><span class="copyable" data-copy="${esc(oldDir)}" data-copy-label="原目录" title="点击复制原目录">${esc(oldDir)}</span><span class="file-time">${item.mtime ? fmtDate(item.mtime) : ""}</span></div>
+          <div class="file-path-line"><span class="fl-label">原目录：</span><span class="copyable" data-copy="${esc(oldDir)}" data-copy-label="原目录" title="点击复制原目录">${esc(oldDir)}</span><span class="file-time" title="扫描识别时间（本工具时钟）">${item.seen_at ? fmtDate(item.seen_at) : ""}</span></div>
         </div>
       </td>
       <td class="col-act">${hideActions ? "" : `${item.error || issue ? `<button class="btn ghost" data-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${state.reprobePaths.has(item.path) ? "探测中…" : "重探"}</button>` : ""}<button class="btn ghost" data-action="match">匹配</button><button class="btn ghost" data-action="media">信息</button>`}</td>
@@ -3203,7 +3203,7 @@
       const name = op ? basename(op.target) : item.name;
       const target = op ? op.target : "未生成（缺少 TMDB 匹配）";
       const status = op ? (op.status === "ok" ? "可执行" : op.status) : "跳过";
-      const when = item.mtime ? fmtDate(item.mtime) : "—";
+      const when = item.seen_at ? fmtDate(item.seen_at) : "—";
       return `<tr><td>${esc(item.name)}</td><td>${esc(name)}</td><td class="src" title="${esc(target)}">${esc(target)}</td><td>${esc(when)}</td><td><span class="status-pill ${op && op.status === "ok" ? "done" : "warn"}">${esc(status)}</span></td></tr>`;
     }).join("");
     const pager = totalPages > 1 ? `<div class="pager">
@@ -3222,7 +3222,7 @@
           </select>
         </div>
         <div class="table-wrap"><table class="items-table">
-          <thead><tr><th>源文件</th><th>最终文件名</th><th>最终完整路径</th><th>修改时间</th><th>状态</th></tr></thead>
+          <thead><tr><th>源文件</th><th>最终文件名</th><th>最终完整路径</th><th>识别时间</th><th>状态</th></tr></thead>
           <tbody>${rows}</tbody>
         </table></div>
         ${pager}
