@@ -25,8 +25,7 @@
     </div>
     <nav class="nav">
       <button class="nav-item active" data-goto="dashboard">概览</button>
-      <button class="nav-item" data-goto="scan">扫描整理</button>
-      <button class="nav-item" data-goto="probe">媒体探测</button>
+      <button class="nav-item" data-goto="scan">媒体库</button>
       <button class="nav-item" data-goto="cd2">CD2 助手</button>
       <button class="nav-item" data-goto="history">历史</button>
       <button class="nav-item" data-goto="settings">设置</button>
@@ -92,11 +91,43 @@
     <section class="page" id="page-scan">
       <div class="page-head">
         <div>
-          <div class="eyebrow">SCAN &amp; RENAME</div>
-          <h1>扫描整理</h1>
-          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每个分组信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
+          <div class="eyebrow">MEDIA LIBRARIES</div>
+          <h1>媒体库</h1>
+          <p>添加媒体库，扫描识别、确认匹配、整理改名。每个库独立任务并行处理，所有改动都可在历史页撤销。</p>
         </div>
       </div>
+
+      <details class="card probe-card" id="probe-panel">
+        <summary>探测 / 预览<span class="hint">单文件探测 · 目录整理路径预览</span></summary>
+        <div class="probe-card-body">
+          <div class="probe-controls">
+            <input class="input" id="probe-path" placeholder="/115open/电影/某部电影.mkv 或目录">
+            <button class="btn tiny ghost" id="btn-probe-pick">选择文件</button>
+            <button class="btn tiny ghost" id="btn-probe-pick-dir">选择目录</button>
+            <button class="btn primary" id="btn-probe">探测文件</button>
+            <button class="btn tiny ghost" id="btn-probe-log">探测日志</button>
+          </div>
+          <div class="row-2">
+            <label class="field"><span>目录整理模式</span>
+              <select id="preview-mode">
+                <option value="inplace">原地重命名</option>
+                <option value="organize">目录整理</option>
+              </select>
+            </label>
+            <label class="field"><span>目标目录（目录整理时）</span>
+              <div class="input-with-button"><input id="preview-target" readonly placeholder="选择整理目标目录"><button class="btn tiny ghost" id="btn-preview-target">选择</button></div>
+            </label>
+          </div>
+          <div class="inline-actions">
+            <button class="btn primary" id="btn-preview-dir">预览目录最终路径</button>
+            <button class="btn tiny ghost" id="btn-preview-log">预览日志</button>
+            <span class="hint" id="preview-state"></span>
+          </div>
+          <p class="hint">选目录后可预览每个文件的最终文件名和完整目标路径；不会执行改名。</p>
+          <div id="directory-preview"></div>
+          <div id="probe-result"></div>
+        </div>
+      </details>
 
       <div class="card scan-library-card">
         <div class="card-head">
@@ -115,45 +146,6 @@
         <div id="scan-roots" class="scan-roots"></div>
       </div>
 
-    </section>
-
-    <!-- ============================ probe ============================ -->
-    <section class="page" id="page-probe">
-      <div class="page-head">
-        <div>
-          <div class="eyebrow">MEDIA INSPECTOR</div>
-          <h1>媒体探测</h1>
-          <p>单独查看一个文件的完整视频/音频信息：编码、分辨率、帧率、HDR、音轨，以及每项结论来自 ffprobe 还是 MediaInfo。</p>
-        </div>
-      </div>
-      <div class="card">
-        <div class="probe-controls">
-          <input class="input" id="probe-path" placeholder="/115open/电影/某部电影.mkv 或目录">
-          <button class="btn tiny ghost" id="btn-probe-pick">选择文件</button>
-          <button class="btn tiny ghost" id="btn-probe-pick-dir">选择目录</button>
-          <button class="btn primary" id="btn-probe">探测文件</button>
-          <button class="btn tiny ghost" id="btn-probe-log">探测日志</button>
-        </div>
-        <div class="row-2">
-          <label class="field"><span>目录整理模式</span>
-            <select id="preview-mode">
-              <option value="inplace">原地重命名</option>
-              <option value="organize">目录整理</option>
-            </select>
-          </label>
-          <label class="field"><span>目标目录（目录整理时）</span>
-            <div class="input-with-button"><input id="preview-target" readonly placeholder="选择整理目标目录"><button class="btn tiny ghost" id="btn-preview-target">选择</button></div>
-          </label>
-        </div>
-        <div class="inline-actions">
-          <button class="btn primary" id="btn-preview-dir">预览目录最终路径</button>
-          <button class="btn tiny ghost" id="btn-preview-log">预览日志</button>
-          <span class="hint" id="preview-state"></span>
-        </div>
-        <p class="hint">选目录后可预览每个文件的最终文件名和完整目标路径；不会执行改名。</p>
-      </div>
-      <div id="directory-preview"></div>
-      <div id="probe-result"></div>
     </section>
 
     <!-- ============================ local CD2 helper ============================ -->
@@ -192,9 +184,16 @@
         </div>
       </div>
 
-      <div class="grid-2 settings-grid">
+      <div class="settings-tabs" id="settings-tabs">
+        <button class="settings-tab active" data-settings-tab="tmdb">TMDB</button>
+        <button class="settings-tab" data-settings-tab="probe">探测与音频</button>
+        <button class="settings-tab" data-settings-tab="scan">扫描与限速</button>
+        <button class="settings-tab" data-settings-tab="template">命名模板</button>
+      </div>
+
+      <div class="settings-pane" data-settings-pane="tmdb">
         <div class="card">
-          <h3>TMDB</h3>
+          <div class="card-head"><div><h3>TMDB</h3><p>用于影片识别、海报和元数据。</p></div></div>
           <label class="field">
             <span>API Read Access Token <em>v4 Bearer 或 v3 API Key</em></span>
             <input type="password" id="set-tmdb-token" placeholder="留空表示不修改已保存的 Token">
@@ -223,7 +222,7 @@
                 <option value="en-US">English（en-US）</option>
               </select>
             </label>
-            <label class="field">
+            <label class="field" title="TMDB 搜索得分低于该值的匹配会进入待确认">
               <span>匹配阈值</span>
               <input type="number" id="set-threshold" min="0" max="1" step="0.05">
             </label>
@@ -234,16 +233,18 @@
           </div>
           <div id="tmdb-test-result" class="connect-test hidden"></div>
         </div>
+      </div>
 
+      <div class="settings-pane hidden" data-settings-pane="probe">
         <div class="card">
-          <h3>探测与音频</h3>
+          <div class="card-head"><div><h3>探测与音频</h3><p>解码确认 HDR、选择音轨，以及单次探测的超时和读取量。</p></div></div>
           <div class="row-2">
-            <label class="field">
+            <label class="field" title="对容器元数据看不到 HDR10+/HDR Vivid 的文件，解码前几帧做最终确认">
               <span>动态 HDR 探测</span>
               <select id="set-deep-hdr">
-                <option value="always">精确（推荐，总是解码多帧）</option>
-                <option value="auto">自动（较快，可能漏 HDR Vivid）</option>
-                <option value="off">关闭（不推荐）</option>
+                <option value="always">每个文件都解码确认（最精确）</option>
+                <option value="auto">仅存疑文件解码（较快）</option>
+                <option value="off">关闭</option>
               </select>
             </label>
             <label class="field">
@@ -252,70 +253,100 @@
             </label>
           </div>
           <div class="row-2">
-            <label class="field"><span>并行扫描库数</span><input type="number" id="set-max-scans" min="1" max="10" title="同时扫描的媒体库数量；总探测进程数约等于两者乘积"></label>
-            <label class="field"><span>并发探测数（每库）</span><input type="number" id="set-concurrency" min="1" max="8" title="同时探测的文件数；TMDB 匹配与整理保持串行"></label>
+            <label class="field" title="MediaInfo 与整体探测的超时">
+              <span>单文件探测超时（秒）</span><input type="number" id="set-timeout" min="30" max="1800">
+            </label>
+            <label class="field" title="ffprobe 单次运行超时；CD2 远程流建议 10~20 秒">
+              <span>ffprobe 超时（秒）</span><input type="number" id="set-ffprobe-timeout" min="1" max="600">
+            </label>
           </div>
           <div class="row-2">
-            <label class="field"><span>单文件超时（秒）</span><input type="number" id="set-timeout" min="30" max="1800"></label>
-            <label class="field"><span>ffprobe 超时（秒）</span><input type="number" id="set-ffprobe-timeout" min="1" max="600"></label>
+            <label class="field" title="ffprobe 分析本地文件时最多读取的数据量，不是读取整个文件">
+              <span>本地探测读取量（MB）</span><input type="number" id="set-read-mb" min="8" max="512">
+            </label>
+            <label class="field" title="小于该体积的视频视为样片/预告，跳过">
+              <span>最小文件大小（MB）</span><input type="number" id="set-minsize" min="0">
+            </label>
           </div>
           <div class="row-2">
-            <label class="field"><span>探测读取上限（MB）</span><input type="number" id="set-read-mb" min="8" max="512"></label>
-            <label class="field"><span>最小文件大小（MB，过滤样片）</span><input type="number" id="set-minsize" min="0"></label>
-          </div>
-          <div class="row-2">
-            <label class="field"><span>远程探测读取上限 (MB)</span><input type="number" id="set-read-mb-remote" name="probe_read_mb_remote" min="4" max="512" title="CD2 远程流探测最多读取的数据量；本地盘使用上面的探测读取上限"></label>
+            <label class="field" title="CD2 远程流探测最多读取的数据量；本地盘使用上面的本地探测读取量">
+              <span>网盘探测读取量（MB）</span><input type="number" id="set-read-mb-remote" name="probe_read_mb_remote" min="4" max="512">
+            </label>
             <label class="field"><span></span><span class="hint">CD2 远程流探测最多读取的数据量；越小越省流量、对网盘更友好，moov 在文件尾部的 MP4 可能需要调大。</span></label>
           </div>
-          <div class="row-2">
-            <label class="field"><span>扫描文件间隔（秒，防限流）</span><input type="number" id="set-scan-interval" min="0" max="60" step="0.5"></label>
-            <label class="field"><span>每发现文件数（个）</span><input type="number" id="set-discover-batch" min="10" max="5000"></label>
-            <label class="field"><span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5"></label>
+          <p class="hint">默认精确优先：MediaInfo 全速解析 + ffprobe 大 probesize + 动态 HDR 解码检测，尽量不漏 HDR Vivid / HDR10+ 和多音轨。探测读取量是 ffprobe 单次分析的 probesize，不是整个文件。</p>
+          <div class="check-row">
+            <label class="check"><input type="checkbox" id="set-probe"> <span>扫描时探测媒体</span></label>
           </div>
-          <p class="hint">默认按精确优先：MediaInfo 全速解析 + ffprobe 大 probesize + 首 10 帧动态 HDR 检测。慢一些，但尽量不漏 HDR Vivid / HDR10+ / 多音轨。探测读取上限是 ffprobe 的 probesize，不是读取整个文件；100GB 电影也不需要按文件大小同比放大。</p>
-          <p class="hint">并行扫描库数控制同时扫描的媒体库数量；并发探测数控制每个库同时探测的文件数，CD2 原生扫描同样生效。总探测进程数约等于「并行扫描库数 × 并发探测数」。TMDB 匹配与分组按顺序串行，整理（重命名、迁移）由全局锁串行执行，始终单线程。并发大于 1 时，扫描文件间隔按「间隔 ÷ 并发」提交。</p>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head"><div><h3>重命名模板</h3><p>原地重命名和目录整理各有一套独立模板。方括号 <code>[...]</code> 是可选段；用 <code>{season:02d}</code> 补零。</p></div></div>
-        <div class="template-block">
-          <h4>原地重命名模板</h4>
-          <p class="hint">只改文件名/已有文件夹名，不移动文件、不创建 Season 子目录。</p>
-          <label class="field"><span>电影文件</span><textarea id="set-movie-template" rows="2"></textarea></label>
-          <label class="field"><span>电视剧文件</span><textarea id="set-tv-template" rows="2"></textarea></label>
+      <div class="settings-pane hidden" data-settings-pane="scan">
+        <div class="card">
+          <div class="card-head"><div><h3>扫描与限速</h3><p>并行度和网盘限速保护，防止触发 115 风控。</p></div></div>
           <div class="row-2">
-            <label class="field"><span>电影文件夹（可选）</span><textarea id="set-movie-folder-template" rows="2"></textarea></label>
-            <label class="field"><span>电视剧文件夹（预留）</span><textarea id="set-tv-folder-template" rows="2"></textarea></label>
+            <label class="field" title="同时扫描的媒体库数量；总探测进程数约等于两者乘积">
+              <span>同时扫描的媒体库数</span><input type="number" id="set-max-scans" min="1" max="10">
+            </label>
+            <label class="field" title="同时探测的文件数；TMDB 匹配与整理保持串行">
+              <span>每库同时探测文件数</span><input type="number" id="set-concurrency" min="1" max="8">
+            </label>
           </div>
-          <div class="template-sample" id="sample-inplace"></div>
-        </div>
-
-        <div class="template-block">
-          <h4>目录整理模式模板</h4>
-          <p class="hint">按电影/电视剧文件夹模板创建目录，再移动文件；电视剧会自动加一季目录。预览会显示目标路径。</p>
-          <label class="field"><span>电影文件</span><textarea id="set-org-movie-template" rows="2"></textarea></label>
-          <label class="field"><span>电视剧文件</span><textarea id="set-org-tv-template" rows="2"></textarea></label>
-          <div class="row-2">
-            <label class="field"><span>电影文件夹</span><textarea id="set-org-movie-folder-template" rows="2"></textarea></label>
-            <label class="field"><span>电视剧文件夹</span><textarea id="set-org-tv-folder-template" rows="2"></textarea></label>
+          <div class="row-3">
+            <label class="field" title="每探测一个文件后的间隔，防止触发 115 风控；0 为不限速">
+              <span>网盘限速间隔（秒/文件）</span><input type="number" id="set-scan-interval" min="0" max="60" step="0.5">
+            </label>
+            <label class="field" title="目录枚举分批进行，每批之间暂停">
+              <span>每批枚举文件数</span><input type="number" id="set-discover-batch" min="10" max="5000">
+            </label>
+            <label class="field" title="两批目录枚举之间的休息时间，给网盘喘息">
+              <span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5">
+            </label>
           </div>
-          <label class="field"><span>季文件夹</span><textarea id="set-org-season-folder-template" rows="2"></textarea></label>
-          <div class="template-sample" id="sample-organize"></div>
+          <p class="hint">总探测进程数 ≈「同时扫描的媒体库数 × 每库同时探测文件数」。TMDB 匹配与整理按顺序串行执行；网盘限速间隔按并发数均分提交。</p>
         </div>
+      </div>
 
-        <div class="field-library">
-          <div class="card-head"><div><h4>可用字段</h4><p>点字段插入到最近编辑的模板。右侧是演示值，实际值来自 TMDB / ffprobe。</p></div></div>
-          <div id="field-library"></div>
-          <p class="hint">演示包含 WEB-DL / Netflix / 发布组；实际默认命名仍不自动使用这些字段，只有手动覆盖平台后才会有值。</p>
-        </div>
-        <div class="check-row">
-          <label class="check"><input type="checkbox" id="set-folders"> <span>同时重命名电影文件夹</span></label>
-          <label class="check"><input type="checkbox" id="set-tmdb-tag"> <span>文件名带 tmdb-id</span></label>
-          <label class="check"><input type="checkbox" id="set-org-categories"> <span>目录整理按 电影/电视剧/动漫/综艺/纪录片 分类</span></label>
-          <label class="check"><input type="checkbox" id="set-delete-empty"> <span>整理后清理空源目录</span></label>
-          <label class="check"><input type="checkbox" id="set-dry"> <span>生成计划后自动预览</span></label>
-          <label class="check"><input type="checkbox" id="set-probe"> <span>扫描时探测媒体</span></label>
+      <div class="settings-pane hidden" data-settings-pane="template">
+        <div class="card">
+          <div class="card-head"><div><h3>重命名模板</h3><p>原地重命名和目录整理各有一套独立模板。方括号 <code>[...]</code> 是可选段；用 <code>{season:02d}</code> 补零。</p></div></div>
+          <div class="template-block">
+            <h4>原地重命名模板</h4>
+            <p class="hint">只改文件名/已有文件夹名，不移动文件、不创建 Season 子目录。</p>
+            <label class="field"><span>电影文件</span><textarea id="set-movie-template" rows="2"></textarea></label>
+            <label class="field"><span>电视剧文件</span><textarea id="set-tv-template" rows="2"></textarea></label>
+            <div class="row-2">
+              <label class="field"><span>电影文件夹（可选）</span><textarea id="set-movie-folder-template" rows="2"></textarea></label>
+              <label class="field"><span>电视剧文件夹（预留）</span><textarea id="set-tv-folder-template" rows="2"></textarea></label>
+            </div>
+            <div class="template-sample" id="sample-inplace"></div>
+          </div>
+
+          <div class="template-block">
+            <h4>目录整理模式模板</h4>
+            <p class="hint">按电影/电视剧文件夹模板创建目录，再移动文件；电视剧会自动加一季目录。预览会显示目标路径。</p>
+            <label class="field"><span>电影文件</span><textarea id="set-org-movie-template" rows="2"></textarea></label>
+            <label class="field"><span>电视剧文件</span><textarea id="set-org-tv-template" rows="2"></textarea></label>
+            <div class="row-2">
+              <label class="field"><span>电影文件夹</span><textarea id="set-org-movie-folder-template" rows="2"></textarea></label>
+              <label class="field"><span>电视剧文件夹</span><textarea id="set-org-tv-folder-template" rows="2"></textarea></label>
+            </div>
+            <label class="field"><span>季文件夹</span><textarea id="set-org-season-folder-template" rows="2"></textarea></label>
+            <div class="template-sample" id="sample-organize"></div>
+          </div>
+
+          <div class="field-library">
+            <div class="card-head"><div><h4>可用字段</h4><p>点字段插入到最近编辑的模板。右侧是演示值，实际值来自 TMDB / ffprobe。</p></div></div>
+            <div id="field-library"></div>
+            <p class="hint">演示包含 WEB-DL / Netflix / 发布组；实际默认命名仍不自动使用这些字段，只有手动覆盖平台后才会有值。</p>
+          </div>
+          <div class="check-row">
+            <label class="check"><input type="checkbox" id="set-folders"> <span>同时重命名电影文件夹</span></label>
+            <label class="check"><input type="checkbox" id="set-tmdb-tag"> <span>文件名带 tmdb-id</span></label>
+            <label class="check"><input type="checkbox" id="set-org-categories"> <span>目录整理按 电影/电视剧/动漫/综艺/纪录片 分类</span></label>
+            <label class="check"><input type="checkbox" id="set-delete-empty"> <span>整理后清理空源目录</span></label>
+            <label class="check"><input type="checkbox" id="set-dry"> <span>生成计划后自动预览</span></label>
+          </div>
         </div>
       </div>
 

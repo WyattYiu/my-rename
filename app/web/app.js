@@ -323,7 +323,10 @@
     }
     $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.goto === name));
     $$(".page").forEach((page) => page.classList.toggle("active", page.id === "page-" + name));
-    if (name === "settings") fillSettings();
+    if (name === "settings") {
+      fillSettings();
+      restoreSettingsTab();
+    }
     if (name === "history") renderHistory().catch((error) => toast(error.message, true));
     if (name === "cd2") loadCd2().catch((error) => toast(error.message, true));
     if (name === "dashboard") {
@@ -332,6 +335,37 @@
     }
     updateSelection();
     window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ------------------------------------------------------------------ settings tabs
+  const SETTINGS_TAB_KEY = "myrename.settingsTab";
+  const SETTINGS_TABS = ["tmdb", "probe", "scan", "template"];
+
+  function applySettingsTab(name) {
+    if (!SETTINGS_TABS.includes(name)) name = "tmdb";
+    $$(".settings-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.settingsTab === name));
+    $$("[data-settings-pane]").forEach((pane) => {
+      pane.classList.toggle("hidden", pane.dataset.settingsPane !== name);
+    });
+  }
+
+  function readSavedSettingsTab() {
+    try { return localStorage.getItem(SETTINGS_TAB_KEY) || "tmdb"; } catch (_) { return "tmdb"; }
+  }
+
+  function restoreSettingsTab() {
+    applySettingsTab(readSavedSettingsTab());
+  }
+
+  function initSettingsTabs() {
+    $$(".settings-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const name = btn.dataset.settingsTab;
+        applySettingsTab(name);
+        try { localStorage.setItem(SETTINGS_TAB_KEY, name); } catch (_) {}
+      });
+    });
+    restoreSettingsTab();
   }
 
   // ------------------------------------------------------------------ status
@@ -3532,6 +3566,7 @@
       }
     });
     document.addEventListener("focusin", rememberTemplateField);
+    initSettingsTabs();
     $("#field-library").addEventListener("click", (event) => {
       const chip = event.target.closest("[data-template-field]");
       if (chip) insertTemplateField(chip.dataset.templateField);
@@ -3870,8 +3905,10 @@
       toast(error.message, true);
     }
     await restoreLastScan();
-    const initial = (location.hash || "").replace("#", "");
-    if (["dashboard", "scan", "probe", "cd2", "history", "settings"].includes(initial)) {
+    // 旧链接兼容：#probe 页已并入媒体库页
+    let initial = (location.hash || "").replace("#", "");
+    if (initial === "probe") initial = "scan";
+    if (["dashboard", "scan", "cd2", "history", "settings"].includes(initial)) {
       showTab(initial, false);
     }
     if (!state.settings) fillSettings();
@@ -3881,8 +3918,9 @@
   }
 
   window.addEventListener("hashchange", () => {
-    const name = (location.hash || "").replace("#", "");
-    if (["dashboard", "scan", "probe", "cd2", "history", "settings"].includes(name) && name !== state.tab) {
+    let name = (location.hash || "").replace("#", "");
+    if (name === "probe") name = "scan"; // 旧链接兼容：#probe 已并入媒体库页
+    if (["dashboard", "scan", "cd2", "history", "settings"].includes(name) && name !== state.tab) {
       showTab(name, false);
     }
   });

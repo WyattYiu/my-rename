@@ -314,6 +314,29 @@ tbody tr:hover td { background: rgba(255,255,255,.018); }
 /* ------------------------------------------------------------------ probe/media */
 .probe-controls { display: flex; flex-wrap: wrap; gap: 10px; }
 .probe-controls .input { flex: 1 1 240px; min-width: 0; }
+details.probe-card { padding: 0; }
+details.probe-card > summary {
+  display: flex; align-items: baseline; gap: 12px;
+  padding: 20px 22px; margin: 0;
+  font-size: 15px; font-weight: 600; color: var(--text);
+  cursor: pointer; list-style: none; user-select: none;
+  border-radius: var(--radius);
+  transition: .18s ease;
+}
+details.probe-card > summary::-webkit-details-marker { display: none; }
+details.probe-card > summary .hint { font-weight: 400; }
+details.probe-card > summary::after {
+  content: "▸"; margin-left: auto; color: var(--muted-2); font-size: 13px;
+  transition: transform .18s ease;
+}
+details.probe-card > summary:hover { color: var(--accent); }
+details.probe-card[open] > summary {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+details.probe-card[open] > summary::after { transform: rotate(90deg); }
+details.probe-card > .probe-card-body { padding: 22px; }
 .media-hero { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; margin-bottom: 18px; }
 .media-hero h2 { margin: 4px 0 6px; font-size: 22px; word-break: break-all; }
 .media-hero .path { font-family: var(--mono); color: var(--muted-2); font-size: 11px; word-break: break-all; }
@@ -335,6 +358,16 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 
 /* ------------------------------------------------------------------ settings */
 .settings-grid .card { margin-bottom: 0; }
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 18px; }
+.settings-tab {
+  border: 0; background: transparent; color: var(--muted);
+  padding: 8px 14px; border-radius: 9px; font-size: 13.5px;
+  cursor: pointer; transition: .18s ease;
+}
+.settings-tab:hover { color: var(--text); background: rgba(255,255,255,.04); }
+.settings-tab.active { color: var(--accent); background: var(--accent-soft); }
+.settings-pane > .card { margin-bottom: 0; }
+.settings-pane { margin-bottom: 18px; }
 .roots-editor { display: flex; flex-direction: column; gap: 10px; }
 .root-row { display: grid; grid-template-columns: 180px 1fr 34px; gap: 9px; align-items: center; }
 .root-row input { font-family: var(--mono); font-size: 12px; }
