@@ -319,3 +319,57 @@ def test_unknown_audio_codec_falls_back_to_short_tag():
     )
     assert codec == "MP2"
     assert display == "MP2"
+
+
+def test_probe_remote_retries_with_fresh_url_on_403(monkeypatch):
+    """115 直链过期（403）时自动换新直链重试一次。"""
+    from app.probe import ProbeRunner
+    from app.probe.ffprobe import ProbeError
+
+    calls = []
+
+    def fake_run(url, timeout=30, read_mb=64):
+        calls.append(url)
+        if url == "stale-url":
+            raise ProbeError(
+                'GeneralFailure("read_from_url /x.mkv error, response status code 403 Forbidden")'
+            )
+        return _ffprobe()
+
+    monkeypatch.setattr("app.probe.ffprobe.run", fake_run)
+    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8)
+    refetches = []
+
+    def refetch():
+        refetches.append(True)
+        return "fresh-url"
+
+    data = runner.probe_remote("/x/剧.S01E01.mkv", "stale-url", refetch_url=refetch)
+    assert calls == ["stale-url", "fresh-url"]
+    assert len(refetches) == 1
+    assert data["video"]["resolution"] == "2160p"
+
+
+def test_probe_remote_no_refetch_raises_cleanly(monkeypatch):
+    """未提供 refetch 或非 403 错误时保持原失败行为。"""
+    from app.probe import ProbeRunner
+    from app.probe.ffprobe import ProbeError
+
+    calls = []
+
+    def fake_run(url, timeout=30, read_mb=64):
+        calls.append(url)
+        raise ProbeError("connection reset by peer")
+
+    monkeypatch.setattr("app.probe.ffprobe.run", fake_run)
+    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8)
+    with pytest.raises(ProbeError):
+        runner.probe_remote("/x/f.mkv", "url", refetch_url=lambda: "new")
+    assert calls == ["url"]  # 非 403 不重试
+
+
+def test_is_forbidden_error():
+    from app.probe import is_forbidden_error
+
+    assert is_forbidden_error('x error, response status code 403 Forbidden')
+    assert not is_forbidden_error("connection reset by peer")

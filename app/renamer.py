@@ -788,7 +788,8 @@ def build_plan_cd2(
             if media is None:
                 link = download_url(url, source, **auth)
                 media = probe_runner.probe_remote(
-                    source, link, size=info.get("size", 0), mtime=info.get("mtime", 0)
+                    source, link, size=info.get("size", 0), mtime=info.get("mtime", 0),
+                    refetch_url=lambda: download_url(url, source, **auth),
                 )
         except Exception as exc:
             warnings.append(f"CD2 探测失败 {posixpath.basename(source)}：{exc}")

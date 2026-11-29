@@ -17,7 +17,7 @@ class FakeProbe:
     def peek_cached(self, path, size=None, mtime=None):
         return None
 
-    def probe_remote(self, path, url, *, size=0, mtime=0):
+    def probe_remote(self, path, url, *, size=0, mtime=0, refetch_url=None):
         with self.lock:
             self.active += 1
             self.peak = max(self.peak, self.active)

@@ -673,6 +673,12 @@ def scan_cd2(
             )
             media = probe_runner.probe_remote(
                 entry.path, url, size=entry.size, mtime=entry.mtime, **probe_kwargs,
+                refetch_url=lambda: download_url(
+                    settings.data.get("cd2_url") or "", entry.path,
+                    username=settings.data.get("cd2_username", ""),
+                    password=settings.data.get("cd2_password", ""),
+                    token=settings.data.get("cd2_token", ""),
+                ),
             )
             return media, ""
         except Exception as exc:

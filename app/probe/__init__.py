@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any
+from typing import Any, Callable
 from . import ffprobe, mediainfo
 from .ffprobe import DeepHdr, ProbeError
 from .merge import merge_media_info
@@ -15,6 +15,12 @@ from ..websource import detect_web_source, extract_metadata_texts, read_nfo
 log = logging.getLogger(__name__)
 
 PROBE_SCHEMA = 11
+
+
+def is_forbidden_error(exc: Exception | str) -> bool:
+    """CD2/115 rejected the stream: expired signed URL or risk control."""
+    text = str(exc)
+    return "403" in text or "forbidden" in text.lower()
 
 
 def _ffprobe_with_timeout_retry(run, base_timeout: float):
@@ -170,6 +176,13 @@ class ProbeRunner:
         return data
 
     # ------------------------------------------------------------------
+    def _remote_ffprobe(self, path: str, url: str) -> dict:
+        return _ffprobe_with_timeout_retry(
+            lambda timeout: ffprobe.run(url, timeout=timeout, read_mb=self.read_mb_remote),
+            self.ffprobe_timeout,
+        )
+
+    # ------------------------------------------------------------------
     def probe_remote(
         self,
         path: str,
@@ -178,20 +191,40 @@ class ProbeRunner:
         size: int = 0,
         mtime: float = 0.0,
         refresh: bool = False,
+        refetch_url: Callable[[], str] | None = None,
     ) -> dict:
-        """Probe a CD2 HTTP stream without a local FUSE mount."""
+        """Probe a CD2 HTTP stream without a local FUSE mount.
+
+        ``refetch_url`` returns a freshly signed download URL: when the cloud
+        provider rejects the stream with 403 (expired direct link or risk
+        control), the probe retries once with a new URL instead of failing
+        the file.
+        """
         if self.cache is not None and not refresh:
             cached = self.cache.get_probe(path, int(size), float(mtime), self.versions)
             if cached:
                 return cached
         errors: list[str] = []
+        ff_data = None
         try:
-            ff_data = _ffprobe_with_timeout_retry(
-                lambda timeout: ffprobe.run(url, timeout=timeout, read_mb=self.read_mb_remote),
-                self.ffprobe_timeout,
-            )
+            ff_data = self._remote_ffprobe(path, url)
         except ProbeError as exc:
-            raise ProbeError(f"CD2 远程探测失败：{exc}") from exc
+            if refetch_url is None or not is_forbidden_error(exc):
+                raise ProbeError(f"CD2 远程探测失败：{exc}") from exc
+            log.warning("probe stream rejected (403) for %s; retrying with a fresh URL", path)
+            try:
+                url = refetch_url()
+            except Exception as fetch_exc:
+                raise ProbeError(
+                    f"CD2 远程探测失败：{exc}（重取直链也失败：{fetch_exc}）"
+                ) from fetch_exc
+            try:
+                ff_data = self._remote_ffprobe(path, url)
+            except ProbeError as exc2:
+                raise ProbeError(
+                    f"CD2 远程探测失败：{exc2}（已换新直链重试一次仍 403，"
+                    "可能是 115 限流或文件无读取权限；稍后会自动退避重试）"
+                ) from exc2
         deep = None
         deep_probed = False
         if self._needs_deep(ff_data, None, path):
@@ -202,7 +235,20 @@ class ProbeRunner:
                 )
                 deep_probed = True
             except Exception as exc:
-                errors.append(f"深度 HDR：{exc}")
+                if refetch_url is None or not is_forbidden_error(exc):
+                    errors.append(f"深度 HDR：{exc}")
+                else:
+                    # Deep scan reads the stream a second time; the direct
+                    # link can expire between the two reads.
+                    try:
+                        url = refetch_url()
+                        deep = _ffprobe_with_timeout_retry(
+                            lambda timeout: ffprobe.deep_hdr_scan(url, timeout=timeout),
+                            min(self.ffprobe_timeout, 120),
+                        )
+                        deep_probed = True
+                    except Exception as exc2:
+                        errors.append(f"深度 HDR：{exc2}（换新直链重试后仍失败）")
         info = merge_media_info(
             path,
             ff_data,
