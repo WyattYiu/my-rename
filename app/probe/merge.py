@@ -158,7 +158,9 @@ def normalize_video_codec(*values: Any) -> str:
         for needle, name in _VIDEO_CODECS.items():
             if needle in key:
                 return name
-        return text
+        # Unknown engine string: drop parenthetical notes ("MPEG Video
+        # (Version 2)" -> "MPEG Video") to keep filenames readable.
+        return re.sub(r"\s*\([^)]*\)", "", text).strip() or text
     return ""
 
 
@@ -614,8 +616,34 @@ def _audio_codec(
         return "Opus", "Opus", profile or "Opus", atmos, dtsx, False
     if "vorbis" in ff_name or "vorbis" in fmt:
         return "Vorbis", "Vorbis", profile or "Vorbis", atmos, dtsx, False
-    display = commercial or mi_format or _text(ff, "codec_long_name") or "Unknown"
-    return display, display, profile, atmos, dtsx, False
+    short = _fallback_audio_short(ff_name, fmt, profile, commercial or mi_format or _text(ff, "codec_long_name"))
+    return short, short, profile, atmos, dtsx, False
+
+
+def _fallback_audio_short(ff_name: str, fmt: str, profile: Any, display: str) -> str:
+    """Map unknown codecs to the industry-standard short tag.
+
+    Engine strings are verbose ("MP2 (MPEG audio layer 2)"); release-name
+    conventions use the short form ("MP2").  Strip parenthetical notes and
+    match the common community tags; fall back to the cleaned engine name.
+    """
+    haystack = " ".join([ff_name, fmt, str(profile or "")]).lower()
+    if ff_name == "mp3" or "layer 3" in haystack or "layer iii" in haystack:
+        return "MP3"
+    if ff_name in ("mp2", "mpga", "mp1") or "layer 2" in haystack or "layer ii" in haystack:
+        return "MP2"
+    if "mpeg audio" in haystack:
+        # MPEG Audio without a layer hint: MP3 is the common default.
+        return "MP3"
+    for needle, tag in (
+        ("wma", "WMA"), ("amr", "AMR"), ("ape", "APE"), ("midi", "MIDI"),
+        ("g711", "G.711"), ("g722", "G.722"), ("g726", "G.726"), ("g729", "G.729"),
+    ):
+        if needle in haystack:
+            return tag
+    text = re.sub(r"\([^)]*\)", "", str(display or "")).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text or "Unknown"
 
 
 def _audio_label(codec: str, layout: str, atmos: bool, dtsx: bool, vivid: bool) -> str:
@@ -640,7 +668,8 @@ def _audio_score(codec: str, layout: str, atmos: bool, dtsx: bool, vivid: bool, 
     base = {
         "AudioVivid": 82, "TrueHD": 80, "DTS-HD.MA": 74, "DTS-HD.HRA": 68,
         "FLAC": 64, "DTS-X": 76, "DTS": 58, "DDP": 54, "DD": 50,
-        "AAC": 40, "ALAC": 62, "PCM": 45, "Opus": 38,
+        "AAC": 40, "ALAC": 62, "PCM": 45, "Opus": 38, "Vorbis": 34,
+        "MP3": 26, "MP2": 24, "WMA": 20, "AMR": 12,
     }.get(codec, 30)
     if atmos:
         base += 14

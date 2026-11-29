@@ -157,3 +157,12 @@ def test_build_context_exposes_show_type():
         {"title": "奖门人", "media_type": "tv", "show_type": "Reality"},
     )
     assert context["show_type"] == "Reality"
+
+def test_normalize_audio_label_short_tags():
+    from app.naming import normalize_audio_label
+
+    assert normalize_audio_label("MP2 (MPEG audio layer 2).2.0") == "MP2.2.0"
+    assert normalize_audio_label("MPEG Audio Layer 3") == "MP3"
+    assert normalize_audio_label("TrueHD7.1.Atmos") == "TrueHD7.1.Atmos"
+    assert normalize_audio_label("FLAC2.0") == "FLAC2.0"
+    assert normalize_audio_label("") == ""
