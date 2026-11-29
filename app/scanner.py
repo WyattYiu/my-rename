@@ -394,8 +394,14 @@ def scan_root(
         _wait_if_paused(pause_event, cancel_event)
         current_interval = _live_interval(live_settings, settings)
         # Concurrent probing already paced the reads; don't throttle the
-        # matching pass again.
-        if current_interval > 0 and index > 0 and (sequential or not use_probe):
+        # matching pass again.  Files whose probe result is already cached
+        # (and fast mode, which reads nothing per file) skip the idle wait —
+        # no stream is read for them, so pacing would only burn time without
+        # reducing load on the cloud provider.
+        cache_hit = False
+        if use_probe and not refresh:
+            cache_hit = probe_runner.peek_cached(entry.path) is not None
+        if current_interval > 0 and index > 0 and (sequential or not use_probe) and not cache_hit:
             time.sleep(current_interval)
         if sequential:
             _refresh_probe_runner(probe_runner, live_settings)
@@ -650,6 +656,14 @@ def scan_cd2(
         """
         if fast:
             return None, ""
+        probe_kwargs = {"refresh": True} if refresh else {}
+        # Cache hit means probe_remote will not read a single byte from the
+        # stream: skip download_url entirely (one RPC less per file, and the
+        # cloud provider is never touched for already-known files).
+        if not refresh:
+            cached = probe_runner.peek_cached(entry.path, entry.size, entry.mtime)
+            if cached:
+                return cached, ""
         try:
             url = download_url(
                 settings.data.get("cd2_url") or "", entry.path,
@@ -657,7 +671,6 @@ def scan_cd2(
                 password=settings.data.get("cd2_password", ""),
                 token=settings.data.get("cd2_token", ""),
             )
-            probe_kwargs = {"refresh": True} if refresh else {}
             media = probe_runner.probe_remote(
                 entry.path, url, size=entry.size, mtime=entry.mtime, **probe_kwargs,
             )
@@ -699,11 +712,14 @@ def scan_cd2(
             return "stop"
         _wait_if_paused(pause_event, cancel_event)
         current_interval = _live_interval(live_settings, settings)
-        # Spread submissions instead of sleeping a full interval per file.
-        # With N workers this keeps the old files/second pacing while filling
-        # all N probe slots.
+        # Cache hits (and fast mode) never read from the stream, so pacing is
+        # pure idle time for them; keep the full interval for real reads to
+        # stay gentle on cloud-provider rate limits.
+        cache_hit = False
+        if not refresh and not fast:
+            cache_hit = probe_runner.peek_cached(entry.path, entry.size, entry.mtime) is not None
         submit_interval = current_interval / workers if workers > 1 else current_interval
-        if submit_interval > 0 and submitted > 0:
+        if submit_interval > 0 and submitted > 0 and not cache_hit:
             _paced_sleep(submit_interval, pause_event, cancel_event)
         _refresh_probe_runner(probe_runner, live_settings)
         if on_stage is not None:

@@ -66,7 +66,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "discover_batch_size": 100,
     "discover_batch_pause": 3.0,
     "probe_read_mb": 128,
-    "deep_hdr": "always",
+    "probe_read_mb_remote": 24,
+    "deep_hdr": "auto",
     "audio_prefer_lang": "",
     "max_scan_files": 5000,
     "delete_empty_dirs": True,
@@ -78,8 +79,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cd2_token": "",
     "scan_prefs": {},
     "cd2_watch_dirs": [],
-    "cd2_watch_seconds": 5,
-    "settings_version": 5,
+    "cd2_watch_seconds": 60,
+    "settings_version": 6,
 }
 
 _ALLOWED = set(DEFAULT_SETTINGS)
@@ -135,6 +136,28 @@ class Settings:
                 self.data["cd2_url"] = "http://host.docker.internal:19798"
             self.data.setdefault("cd2_root", "/cloud")
             self.data["settings_version"] = 5
+            self.migrated = True
+        if raw_version < 6:
+            # Traffic-friendly defaults for cloud providers (115 risk control):
+            # deep HDR decode only runs when the transfer characteristics hint
+            # it is needed, remote probing reads a bounded head instead of the
+            # full 128MB, and the mount watcher polls once a minute instead of
+            # every 5 seconds.
+            if self.data.get("deep_hdr") == "always":
+                self.data["deep_hdr"] = "auto"
+            try:
+                remote_mb = int(self.data.get("probe_read_mb_remote", 0) or 0)
+            except (TypeError, ValueError):
+                remote_mb = 0
+            if remote_mb <= 0:
+                self.data["probe_read_mb_remote"] = 24
+            try:
+                watch = float(self.data.get("cd2_watch_seconds", 0) or 0)
+            except (TypeError, ValueError):
+                watch = 0
+            if 0 < watch <= 5:
+                self.data["cd2_watch_seconds"] = 60
+            self.data["settings_version"] = 6
             self.migrated = True
         if apply_env:
             self._apply_env()
@@ -269,7 +292,7 @@ class Settings:
         if self.data.get("rename_mode") not in ("inplace", "organize"):
             self.data["rename_mode"] = "inplace"
         if self.data["deep_hdr"] not in ("auto", "always", "off"):
-            self.data["deep_hdr"] = "always"
+            self.data["deep_hdr"] = "auto"
         self.data["concurrency"] = max(1, min(8, int(self.data["concurrency"])))
         try:
             self.data["max_parallel_scans"] = max(
@@ -279,6 +302,11 @@ class Settings:
             self.data["max_parallel_scans"] = 5
         self.data["probe_timeout"] = max(30, min(1800, int(self.data["probe_timeout"])))
         self.data["probe_read_mb"] = max(8, min(512, int(self.data.get("probe_read_mb", 128))))
+        try:
+            remote_mb = int(self.data.get("probe_read_mb_remote", 24))
+        except (TypeError, ValueError):
+            remote_mb = 24
+        self.data["probe_read_mb_remote"] = max(4, min(512, remote_mb))
         self.data["cd2_url"] = str(self.data.get("cd2_url") or "http://host.docker.internal:19798").strip().rstrip("/")
         cd2_root = str(self.data.get("cd2_root") or "/cloud").strip()
         if not os.path.isabs(cd2_root):

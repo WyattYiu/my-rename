@@ -93,6 +93,58 @@
     } catch (_) {}
   }
 
+  // 页面在后台时暂停轮询，避免持续请求；恢复可见后下一轮自然继续。
+  const isPageVisible = () => !document.hidden;
+
+  const OVERRIDES_KEY = "myrename.overrides.v1";
+  const OVERRIDES_MAX = 2000;
+
+  // 手动匹配成果持久化：overrides 只存内存会丢，同步写 localStorage。
+  function persistOverrides() {
+    try {
+      if (state.overrides.size > OVERRIDES_MAX) {
+        console.warn(`overrides 超过 ${OVERRIDES_MAX} 条，跳过持久化`);
+        return;
+      }
+      const data = {};
+      for (const [path, value] of state.overrides) data[path] = value;
+      localStorage.setItem(OVERRIDES_KEY, JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  function loadOverrides() {
+    try {
+      const data = JSON.parse(localStorage.getItem(OVERRIDES_KEY) || "null");
+      if (!data || typeof data !== "object") return;
+      for (const [path, value] of Object.entries(data)) {
+        if (value && typeof value === "object") state.overrides.set(path, value);
+      }
+    } catch (_) {}
+  }
+
+  // 恢复扫描结果后调用：清掉已不在当前 items 里的 override，避免无限膨胀。
+  function pruneOverrides(items = state.items) {
+    const paths = new Set((items || []).map((item) => item.path));
+    let changed = false;
+    for (const path of Array.from(state.overrides.keys())) {
+      if (!paths.has(path)) {
+        state.overrides.delete(path);
+        changed = true;
+      }
+    }
+    if (changed) persistOverrides();
+  }
+
+  function setOverride(path, value) {
+    state.overrides.set(path, value);
+    persistOverrides();
+  }
+
+  function deleteOverride(path) {
+    if (!state.overrides.delete(path)) return;
+    persistOverrides();
+  }
+
   function loadScanConfig() {
     try {
       const data = JSON.parse(localStorage.getItem(SCAN_CONFIG_KEY) || "null");
@@ -162,11 +214,19 @@
   }
 
   function toast(message, isError = false) {
-    const node = $("#toast");
-    node.textContent = message;
+    const wrap = $("#toast-wrap");
+    if (!wrap) return;
+    const node = document.createElement("div");
     node.className = "toast show" + (isError ? " err" : "");
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => { node.className = "toast"; }, 3600);
+    node.textContent = message;
+    wrap.appendChild(node);
+    // 最多同时保留 3 条，新的追加到底部，旧的先移除。
+    while (wrap.children.length > 3) wrap.removeChild(wrap.firstChild);
+    const ttl = isError ? 8000 : 3600;
+    setTimeout(() => {
+      node.classList.remove("show");
+      setTimeout(() => node.remove(), 250);
+    }, ttl);
   }
 
   function confirmDialog(message, options = {}) {
@@ -174,11 +234,13 @@
     if (!modal) return Promise.resolve(window.confirm(message));
     const okBtn = $("#btn-confirm-ok");
     const cancelBtn = $("#btn-confirm-cancel");
+    const hint = $(".confirm-hint", modal);
     $("#confirm-title").textContent = options.title || "确认操作";
     $("#confirm-message").textContent = message;
     okBtn.textContent = options.okText || "确定";
     okBtn.classList.toggle("danger", !!options.danger);
     okBtn.classList.toggle("primary", !options.danger);
+    if (hint) hint.textContent = options.danger ? "Esc 取消（危险操作，请点击确认）" : "Esc 取消 · Enter 确认";
     return new Promise((resolve) => {
       let settled = false;
       const finish = (value) => {
@@ -186,6 +248,7 @@
         settled = true;
         okBtn.removeEventListener("click", onOk);
         cancelBtn.removeEventListener("click", onCancel);
+        okBtn.removeEventListener("keydown", onOkKey);
         modal.removeEventListener("cancel", onEsc);
         modal.removeEventListener("click", onBackdrop);
         if (modal.open) modal.close();
@@ -193,14 +256,17 @@
       };
       const onOk = () => finish(true);
       const onCancel = () => finish(false);
+      // 危险操作：回车不触发确认，避免误按（Esc 仍可取消）。
+      const onOkKey = (event) => { if (options.danger && event.key === "Enter") event.preventDefault(); };
       const onEsc = (event) => { event.preventDefault(); finish(false); };
       const onBackdrop = (event) => { if (event.target === modal) finish(false); };
       okBtn.addEventListener("click", onOk);
       cancelBtn.addEventListener("click", onCancel);
+      okBtn.addEventListener("keydown", onOkKey);
       modal.addEventListener("cancel", onEsc);
       modal.addEventListener("click", onBackdrop);
       modal.showModal();
-      okBtn.focus();
+      (options.danger ? cancelBtn : okBtn).focus();
     });
   }
 
@@ -350,7 +416,7 @@
       }
       item.organized = false;
       item.autoStatus = "";
-      state.overrides.delete(source);
+      deleteOverride(source);
       state.appliedPaths.delete(source);
     }
     if (missing.size) {
@@ -997,7 +1063,7 @@
     state.items = state.items.filter((item) => item.rootPath !== rootPath);
     for (const path of removed) {
       state.selected.delete(path);
-      state.overrides.delete(path);
+      deleteOverride(path);
       state.reprobePaths.delete(path);
     }
     for (const key of Object.keys(state.autoStates)) {
@@ -1068,7 +1134,7 @@
     if (autoOrganize) {
       const missing = candidates.find((root) => (state.scanModes.get(root.path) || "organize") === "organize" && !state.scanTargets.get(root.path));
       if (missing) return toast(`请先为 ${missing.name} 选择目录整理目标`, true);
-      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "全部整理？", okText: "全部整理" }))) return;
+      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "全部整理？", okText: "全部整理", danger: true }))) return;
     }
     const batch = candidates.slice(0, slots);
     for (const root of batch) {
@@ -1089,6 +1155,12 @@
   }
 
   async function pollTasks() {
+    if (!isPageVisible()) {
+      // 后台标签页暂停请求，5 秒后重试自身，保持调度链不断。
+      clearTimeout(state.pollTimer);
+      state.pollTimer = setTimeout(pollTasks, 5000);
+      return;
+    }
     const epoch = state.scanEpoch;
     const running = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
     let partialChanged = false;
@@ -1724,7 +1796,7 @@
     const missingFields = Array.from(new Set(group.flatMap((item) => requiredMissing(item))));
     const score = match ? (missingFields.length ? "字段缺失" : Math.round((match.score || 0) * 100) + "%") : "";
     const poster = match && match.poster_url
-      ? `<img class="tmdb-poster group-poster" loading="eager" src="${esc(posterSrc(match.poster_url, "w92"))}" onerror="this.onerror=null;this.src='${esc(match.poster_url)}'" alt="">`
+      ? `<img class="tmdb-poster group-poster" loading="lazy" decoding="async" src="${esc(posterSrc(match.poster_url, "w92"))}" onerror="this.onerror=null;this.src='${esc(match.poster_url)}'" alt="">`
       : `<div class="tmdb-poster group-poster"></div>`;
     const bestAudio = (media.audios || [])[media.best_audio_index] || (media.audios || [])[0] || {};
     const badges = [];
@@ -2194,6 +2266,7 @@
       }
     };
     const pollProgress = async () => {
+      if (document.hidden) return;
       try {
         const p = await api(`/api/apply-progress/${progressId}`);
         if (p && p.status === "organizing") {
@@ -2228,7 +2301,7 @@
       mark("done");
       const renamed = new Set((data.result?.results || []).filter((r) => r.result === "renamed").map((r) => r.source));
       renamed.forEach((path) => {
-        state.overrides.delete(path);
+        deleteOverride(path);
         state.appliedPaths.add(path);
         const row = state.items.find((item) => item.path === path);
         if (row) {
@@ -2296,7 +2369,7 @@
       for (const target of targets) {
         const row = state.items.find((entry) => entry.path === target);
         const existing = state.overrides.get(target) || {};
-        state.overrides.set(target, {
+        setOverride(target, {
           ...existing,
           tmdb_id: candidate.tmdb_id,
           media_type: candidate.media_type,
@@ -2324,7 +2397,7 @@
       if (hasEdits) {
         for (const target of targets) {
           const existing = state.overrides.get(target) || {};
-          state.overrides.set(target, {
+          setOverride(target, {
             ...existing,
             media_type: type,
             title: titleOverride || undefined,
@@ -2339,7 +2412,7 @@
           });
         }
       } else {
-        targets.forEach((target) => state.overrides.delete(target));
+        targets.forEach((target) => deleteOverride(target));
       }
       await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
     }
@@ -2564,7 +2637,7 @@
             );
             const groupKey = sources[0] ? dirname(sources[0]) : "";
             renamed.forEach((path) => {
-              state.overrides.delete(path);
+              deleteOverride(path);
               state.appliedPaths.add(path);
               const row = state.items.find((item) => item.path === path);
               if (row) {
@@ -3276,6 +3349,9 @@
     $("#set-discover-batch").value = settings.discover_batch_size ?? 100;
     $("#set-discover-pause").value = settings.discover_batch_pause ?? 3;
     $("#set-read-mb").value = settings.probe_read_mb;
+    $("#set-read-mb-remote").value = Number.isFinite(Number(settings.probe_read_mb_remote)) && settings.probe_read_mb_remote != null
+      ? settings.probe_read_mb_remote
+      : 24;
     $("#set-minsize").value = settings.min_size_mb;
     $("#set-movie-template").value = settings.movie_template;
     $("#set-tv-template").value = settings.tv_template;
@@ -3296,6 +3372,12 @@
     previewTemplates();
   }
 
+  // 远程探测读取上限：parseInt，非法值回退默认 24（MB）。
+  function parseProbeReadMbRemote(value) {
+    const n = parseInt(value, 10);
+    return Number.isFinite(n) && n > 0 ? n : 24;
+  }
+
   async function saveSettings() {
     try {
       const roots = (state.settings && state.settings.roots) || [];
@@ -3314,6 +3396,7 @@
         discover_batch_size: Number($("#set-discover-batch").value),
         discover_batch_pause: Number($("#set-discover-pause").value),
         probe_read_mb: Number($("#set-read-mb").value),
+        probe_read_mb_remote: parseProbeReadMbRemote($("#set-read-mb-remote").value),
         min_size_mb: Number($("#set-minsize").value),
         movie_template: $("#set-movie-template").value,
         tv_template: $("#set-tv-template").value,
@@ -3458,7 +3541,7 @@
     $("#btn-match-save").addEventListener("click", saveMatch);
     $("#btn-match-clear").addEventListener("click", () => {
       if (state.matchPath) {
-        state.overrides.delete(state.matchPath);
+        deleteOverride(state.matchPath);
         const item = state.items.find((row) => row.path === state.matchPath);
         if (item) item.match = null;
         $("#match-modal").close();
@@ -3542,6 +3625,7 @@
       state.scanTasks = tasks;
       state.items = items;
       state.autoStates = autoStates;
+      pruneOverrides(items);
       state.scanRunning = tasks.some((task) => ["queued", "running"].includes(task.status));
       saveScanConfig();
       renderStatus();
@@ -3756,6 +3840,7 @@
   async function init() {
     initCustomSelects();
     loadScanConfig();
+    loadOverrides();
     bindStatic();
     bindScan();
     try {
@@ -3770,7 +3855,7 @@
     }
     if (!state.settings) fillSettings();
     setInterval(() => {
-      if (state.tab === "dashboard") loadDashboardActive().catch(() => {});
+      if (state.tab === "dashboard" && isPageVisible()) loadDashboardActive().catch(() => {});
     }, 2000);
   }
 

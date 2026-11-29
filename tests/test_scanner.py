@@ -14,6 +14,9 @@ class FakeProbe:
         self.peak = 0
         self.lock = threading.Lock()
 
+    def peek_cached(self, path, size=None, mtime=None):
+        return None
+
     def probe_remote(self, path, url, *, size=0, mtime=0):
         with self.lock:
             self.active += 1

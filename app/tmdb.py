@@ -410,9 +410,26 @@ class TMDBClient:
             ttl=7 * 86400,
         )
 
-    def episode(self, tv_id: int, season: int, episode: int, *, language: str | None = None) -> dict:
-        path = f"/tv/{int(tv_id)}/season/{int(season)}/episode/{int(episode)}"
+    def season(self, tv_id: int, season: int, *, language: str | None = None) -> dict:
+        """Fetch a whole season at once (episode titles for the batch)."""
+        path = f"/tv/{int(tv_id)}/season/{int(season)}"
         return self._request(path, {"language": language or self.language}, ttl=7 * 86400)
+
+    def episode(self, tv_id: int, season: int, episode: int, *, language: str | None = None) -> dict:
+        # One season request (cached for 7 days) replaces one RPC per episode:
+        # a 30-episode season used to cost 30 sequential TMDB calls.
+        data = self.season(tv_id, season, language=language)
+        try:
+            wanted = int(episode)
+        except (TypeError, ValueError):
+            wanted = -1
+        for item in data.get("episodes") or []:
+            try:
+                if int(item.get("episode_number") or -1) == wanted:
+                    return item
+            except (TypeError, ValueError):
+                continue
+        raise TMDBError("TMDB 集数不存在")
 
     @staticmethod
     def _platforms(data: dict) -> list[str]:

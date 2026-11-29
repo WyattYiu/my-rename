@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .cd2_monitor import CD2Monitor, test_cd2
-from .cd2_grpc import download_url, find_file, force_expire_dir_cache, list_subfiles
+from .cd2_grpc import close_all_channels, download_url, find_file, force_expire_dir_cache, list_subfiles
 from .config import Settings, SettingsError
 from .db import Database
 from .jobs import JobManager, apply_group_override, group_override
@@ -40,6 +40,12 @@ logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
+# Process-wide TMDB poster proxy client (see /api/tmdb/image).  Rebuilt only
+# when the proxy setting changes; guarded because the route runs in threads.
+_poster_client: httpx.Client | None = None
+_poster_client_proxy: str | None = None
+_poster_client_lock = threading.Lock()
 
 
 def _default_data_dir() -> str:
@@ -96,6 +102,7 @@ def _make_probe(settings: Settings, db: Database) -> ProbeRunner:
         prefer_lang=str(settings.data["audio_prefer_lang"]),
         cache=db,
         read_mb=int(settings.data.get("probe_read_mb", 64)),
+        read_mb_remote=int(settings.data.get("probe_read_mb_remote", 24)),
     )
 
 
@@ -224,7 +231,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     plans = PlanStore()
     cd2_monitor = CD2Monitor(
         settings.data.get("cd2_watch_dirs", []),
-        interval=float(settings.data.get("cd2_watch_seconds", 5)),
+        interval=float(settings.data.get("cd2_watch_seconds", 60)),
     )
     web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
@@ -242,6 +249,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         )
         yield
         await app.state.cd2_monitor.stop()
+        close_all_channels()
         jobs.executor.shutdown(wait=False)
 
     app = FastAPI(title="my-rename", version=__version__, lifespan=lifespan)
@@ -435,7 +443,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "root": "/",
             "local_root": settings.data.get("cd2_root", "/cloud"),
             "watch_dirs": settings.data.get("cd2_watch_dirs", []),
-            "watch_seconds": settings.data.get("cd2_watch_seconds", 5),
+            "watch_seconds": settings.data.get("cd2_watch_seconds", 60),
             "monitor": app.state.cd2_monitor.status(),
         }
 
@@ -527,7 +535,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         await app.state.cd2_monitor.stop()
         monitor = CD2Monitor(
             dirs,
-            interval=float(settings.data.get("cd2_watch_seconds", 5)),
+            interval=float(settings.data.get("cd2_watch_seconds", 60)),
         )
         app.state.cd2_monitor = monitor
         await monitor.start()
@@ -560,21 +568,39 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         if size not in ("w45", "w92", "w154", "w185", "w200"):
             raise HTTPException(status_code=400, detail="图片尺寸不合法")
         url = f"https://image.tmdb.org/t/p/{size}{path}"
+        global _poster_client, _poster_client_proxy
         try:
-            with httpx.Client(
-                timeout=20,
-                follow_redirects=True,
-                proxy=str(settings.data.get("proxy_url") or "") or None,
-                trust_env=not bool(settings.data.get("proxy_url")),
-            ) as client:
-                response = client.get(url)
-                if response.status_code != 200:
-                    raise HTTPException(status_code=502, detail=f"TMDB 图片返回 {response.status_code}")
-                return Response(
-                    content=response.content,
-                    media_type=response.headers.get("content-type", "image/jpeg"),
-                    headers={"Cache-Control": "public, max-age=86400"},
-                )
+            # Reuse a process-wide client: rebuilding TCP+TLS per poster adds
+            # seconds of latency through proxies and hammers the thread pool
+            # when a page renders dozens of covers at once.
+            with _poster_client_lock:
+                proxy_url = str(settings.data.get("proxy_url") or "")
+                if (
+                    _poster_client is None
+                    or _poster_client_proxy != proxy_url
+                ):
+                    old = _poster_client
+                    _poster_client = httpx.Client(
+                        timeout=20,
+                        follow_redirects=True,
+                        proxy=proxy_url or None,
+                        trust_env=not bool(proxy_url),
+                    )
+                    _poster_client_proxy = proxy_url
+                    if old is not None:
+                        try:
+                            old.close()
+                        except Exception:
+                            pass
+                client = _poster_client
+            response = client.get(url)
+            if response.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"TMDB 图片返回 {response.status_code}")
+            return Response(
+                content=response.content,
+                media_type=response.headers.get("content-type", "image/jpeg"),
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         except HTTPException:
             raise
         except Exception as exc:
