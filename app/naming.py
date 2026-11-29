@@ -826,6 +826,7 @@ def build_context(
         "episode_title": episode_title,
         "genres": genres,
         "genre_ids": _get(match, "genre_ids") or [],
+        "keywords": _get(match, "keywords") or [],
         "origin_country": origin_country,
         "production_countries": production_countries,
         "original_language": original_language,

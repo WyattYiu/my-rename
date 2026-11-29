@@ -43,7 +43,7 @@
         <div class="hero-copy">
           <div class="eyebrow">CLOUD MEDIA · AUTO ORGANIZE</div>
           <h1>云盘影片，<span>自动整理</span></h1>
-          <p>直接读取 CD2 的 115 目录，探测码流并匹配 TMDB，按电影 / 剧集自动改名和整理。不下载、不重新上传。</p>
+          <p>直接读取 CD2 的 115 目录，探测码流并匹配 TMDB；<br>按电影 / 电视剧 / 动漫 / 综艺 / 纪录片整理，不下载、不重新上传。</p>
           <div class="hero-actions">
             <button class="btn primary" data-goto="scan">开始整理</button>
             <button class="btn ghost" data-goto="settings">连接 TMDB</button>
@@ -93,7 +93,7 @@
         <div>
           <div class="eyebrow">SCAN &amp; RENAME</div>
           <h1>扫描整理</h1>
-          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每部电影/剧集信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
+          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每部电影/电视剧信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
         </div>
       </div>
 
@@ -310,22 +310,22 @@
           <h4>原地重命名模板</h4>
           <p class="hint">只改文件名/已有文件夹名，不移动文件、不创建 Season 子目录。</p>
           <label class="field"><span>电影文件</span><textarea id="set-movie-template" rows="2"></textarea></label>
-          <label class="field"><span>剧集文件</span><textarea id="set-tv-template" rows="2"></textarea></label>
+          <label class="field"><span>电视剧文件</span><textarea id="set-tv-template" rows="2"></textarea></label>
           <div class="row-2">
             <label class="field"><span>电影文件夹（可选）</span><textarea id="set-movie-folder-template" rows="2"></textarea></label>
-            <label class="field"><span>剧集文件夹（预留）</span><textarea id="set-tv-folder-template" rows="2"></textarea></label>
+            <label class="field"><span>电视剧文件夹（预留）</span><textarea id="set-tv-folder-template" rows="2"></textarea></label>
           </div>
           <div class="template-sample" id="sample-inplace"></div>
         </div>
 
         <div class="template-block">
           <h4>目录整理模式模板</h4>
-          <p class="hint">按电影/剧集文件夹模板创建目录，再移动文件；剧集会自动加一季目录。预览会显示目标路径。</p>
+          <p class="hint">按电影/电视剧文件夹模板创建目录，再移动文件；电视剧会自动加一季目录。预览会显示目标路径。</p>
           <label class="field"><span>电影文件</span><textarea id="set-org-movie-template" rows="2"></textarea></label>
-          <label class="field"><span>剧集文件</span><textarea id="set-org-tv-template" rows="2"></textarea></label>
+          <label class="field"><span>电视剧文件</span><textarea id="set-org-tv-template" rows="2"></textarea></label>
           <div class="row-2">
             <label class="field"><span>电影文件夹</span><textarea id="set-org-movie-folder-template" rows="2"></textarea></label>
-            <label class="field"><span>剧集文件夹</span><textarea id="set-org-tv-folder-template" rows="2"></textarea></label>
+            <label class="field"><span>电视剧文件夹</span><textarea id="set-org-tv-folder-template" rows="2"></textarea></label>
           </div>
           <label class="field"><span>季文件夹</span><textarea id="set-org-season-folder-template" rows="2"></textarea></label>
           <div class="template-sample" id="sample-organize"></div>
@@ -390,7 +390,7 @@
       </div>
       <div class="match-search">
         <input class="input" id="match-query" placeholder="片名 / 原名">
-        <select id="match-type" class="input short"><option value="movie">电影</option><option value="tv">剧集</option></select>
+        <select id="match-type" class="input short"><option value="movie">电影</option><option value="tv">电视剧</option></select>
         <input class="input short" id="match-year" type="number" placeholder="年份">
         <button class="btn primary" id="btn-match-search">搜索</button>
       </div>

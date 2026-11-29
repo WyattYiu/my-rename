@@ -248,6 +248,7 @@ class TMDBMatch:
     imdb_id: str = ""
     genres: list[str] = field(default_factory=list)
     genre_ids: list[int] = field(default_factory=list)
+    keywords: list[str] = field(default_factory=list)
     origin_country: list[str] = field(default_factory=list)
     production_countries: list[str] = field(default_factory=list)
     original_language: str = ""

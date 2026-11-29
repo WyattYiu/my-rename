@@ -251,6 +251,8 @@ _EUROPE_COUNTRIES = {
     "RO", "RS", "RU", "SE", "SI", "SK", "SM", "UA", "VA",
 }
 _WESTERN_COUNTRIES = {"US", "CA", "AU", "NZ"} | _EUROPE_COUNTRIES
+# 港台 grouping also covers Macau (MO).
+_HK_TW_MO = {"HK", "TW", "MO"}
 _LANGUAGE_COUNTRY = {
     "zh": "CN", "cn": "HK", "ko": "KR", "ja": "JP", "en": "US", "th": "TH",
     "fr": "FR", "de": "DE", "es": "ES", "it": "IT", "pt": "PT", "ru": "RU",
@@ -299,12 +301,18 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     ``origin_country`` 的顺序视为 TMDB 的主次顺序（第一个为主产国），因此
     按顺序取第一个可识别的国家，而不是把 origin 与 production 合并后按固定
     优先级判断。production_countries 只在 origin_country 缺失时兜底。
+    港台分类包含 `HK / TW / MO`（澳门）。
 
     - 纪录片：纪录 / Documentary（电影、剧集、动画纪录片都适用）
-    - 动漫：CN/HK/TW → 国漫，JP → 日漫，欧美 → 欧美动漫，其余 → 其他动漫
-    - 综艺：剧集的真人秀 / 脱口秀
+    - 动漫：CN/HK/TW/MO → 国漫，JP → 日漫，欧美 → 欧美动漫，其余 → 其他动漫
+    - 综艺：电影或剧集的真人秀 / 脱口秀
     - 电视剧 / 电影：再按国家分类，无法识别归到其他剧 / 其他电影
     """
+    raw_keywords = context.get("keywords") or []
+    if isinstance(raw_keywords, str):
+        keyword_text = raw_keywords.casefold()
+    else:
+        keyword_text = " ".join(str(item) for item in raw_keywords).casefold()
     raw_genres = context.get("genres") or []
     if isinstance(raw_genres, str):
         genre_text = raw_genres.casefold()
@@ -332,8 +340,7 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     )
     show_type_key = show_type.strip().casefold()
     variety = (
-        media_type == "tv"
-        and not animation
+        not animation
         and not documentary
         and (
             10764 in genre_ids
@@ -345,6 +352,12 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
                 show_type_key == "scripted"
                 and (35 in genre_ids or "喜剧" in genre_text or "comedy" in genre_text)
                 and (10763 in genre_ids or "新闻" in genre_text or "news" in genre_text)
+            )
+            # Stand-up specials are movies/TV specials tagged Comedy; TMDB does
+            # not use the TV Talk genre for them, but does add this keyword.
+            or (
+                "stand-up comedy" in keyword_text
+                and (35 in genre_ids or "喜剧" in genre_text or "comedy" in genre_text)
             )
         )
     )
@@ -376,14 +389,14 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     # 内地电影因为 production 含 HK 而误判成港台。
     cantonese_hk_tw = (
         language == "cn"
-        and any(code in all_countries for code in ("HK", "TW"))
-        and not any(code in origin for code in ("KR", "JP", "HK", "TW"))
+        and any(code in all_countries for code in _HK_TW_MO)
+        and not any(code in origin for code in ("KR", "JP", "HK", "TW", "MO"))
     )
 
     if animation:
         sub = "其他动漫"
         for code in source:
-            if code in ("CN", "HK", "TW"):
+            if code in ("CN", "HK", "TW", "MO"):
                 sub = "国漫"
                 break
             if code == "JP":
@@ -409,7 +422,7 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
             sub = "港台剧"
         else:
             for code in source:
-                if code in ("HK", "TW"):
+                if code in _HK_TW_MO:
                     sub = "港台剧"
                     break
                 if code == "CN":
@@ -432,7 +445,7 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
     else:
         labels = {
             "KR": "韩国电影", "JP": "日本电影", "HK": "港台电影", "TW": "港台电影",
-            "CN": "国产电影", "IN": "印度电影", "TH": "泰国电影",
+            "MO": "港台电影", "CN": "国产电影", "IN": "印度电影", "TH": "泰国电影",
         }
         for code in source:
             if code in labels:

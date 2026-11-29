@@ -30,6 +30,17 @@ def _normalize_title(value: str) -> str:
     return value.strip()
 
 
+def _keywords(data: dict) -> list[str]:
+    block = data.get("keywords") or {}
+    items = block.get("keywords") or block.get("results") or []
+    result: list[str] = []
+    for item in items:
+        name = str(item.get("name") or "").strip()
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
 def _genre_ids(values) -> list[int]:
     result: list[int] = []
     for value in values or []:
@@ -395,7 +406,7 @@ class TMDBClient:
         path = f"/{'tv' if media_type == 'tv' else 'movie'}/{int(tmdb_id)}"
         return self._request(
             path,
-            {"language": language or self.language, "append_to_response": "external_ids"},
+            {"language": language or self.language, "append_to_response": "external_ids,keywords"},
             ttl=7 * 86400,
         )
 
@@ -444,6 +455,7 @@ class TMDBClient:
             imdb_id=(data.get("external_ids") or {}).get("imdb_id") or "",
             genres=[str(g.get("name") or "") for g in (data.get("genres") or []) if g.get("name")],
             genre_ids=_genre_ids([g.get("id") for g in (data.get("genres") or [])]),
+            keywords=_keywords(data),
             origin_country=[str(c) for c in (data.get("origin_country") or [])],
             production_countries=[
                 str(c.get("iso_3166_1") or "")
@@ -507,6 +519,7 @@ class TMDBClient:
         match.genre_ids = _genre_ids(
             [genre.get("id") for genre in (data.get("genres") or [])]
         ) or match.genre_ids
+        match.keywords = _keywords(data) or match.keywords
         match.origin_country = [str(code) for code in (data.get("origin_country") or [])]
         match.production_countries = [
             str(country.get("iso_3166_1") or "")

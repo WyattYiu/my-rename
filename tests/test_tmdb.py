@@ -148,3 +148,13 @@ def test_to_match_captures_genre_ids():
         {"id": 2, "title": "Y", "genre_ids": ["99", "bad", 99]}, "movie"
     )
     assert movie.genre_ids == [99]
+
+
+def test_tmdb_keywords_parser():
+    from app.tmdb import _keywords
+
+    assert _keywords({"keywords": {"keywords": [{"name": "stand-up comedy"}]}}) == [
+        "stand-up comedy"
+    ]
+    assert _keywords({"keywords": {"results": [{"name": "talk show"}]}}) == ["talk show"]
+    assert _keywords({}) == []

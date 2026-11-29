@@ -133,7 +133,7 @@
     zh: "中文", en: "英语", ja: "日语", ko: "韩语", fr: "法语", de: "德语",
     es: "西班牙语", ru: "俄语", th: "泰语", vi: "越南语", ms: "马来语", id: "印尼语",
   }[code] || code || "—");
-  const mediaLabel = (type) => (type === "tv" ? "剧集" : "电影");
+  const mediaLabel = (type) => (type === "tv" ? "电视剧" : "电影");
   const jobStatusLabel = (status) => ({
     done: "完成", running: "运行中", queued: "排队", error: "失败", cancelled: "已取消",
   }[status] || status);
@@ -346,10 +346,10 @@
       </div>
       <div class="scan-tabs media-tabs">
         <button class="scan-tab ${counts.media === "movie" ? "active" : ""}" data-root-media-tab="${esc(rootPath)}" data-value="movie">电影 <span class="root-movie-count">${counts.movies}</span></button>
-        <button class="scan-tab ${counts.media === "tv" ? "active" : ""}" data-root-media-tab="${esc(rootPath)}" data-value="tv">剧集 <span class="root-tv-count">${counts.tv}</span></button>
+        <button class="scan-tab ${counts.media === "tv" ? "active" : ""}" data-root-media-tab="${esc(rootPath)}" data-value="tv">电视剧 <span class="root-tv-count">${counts.tv}</span></button>
       </div>
       <div class="scan-searchbar">
-        <input class="input" data-root-search="${esc(rootPath)}" value="${esc(counts.search)}" placeholder="搜索电影 / 剧集标题或 TMDB ID">
+        <input class="input" data-root-search="${esc(rootPath)}" value="${esc(counts.search)}" placeholder="搜索电影 / 电视剧标题或 TMDB ID">
         <div class="scan-search-mode">
           <button type="button" class="${counts.searchMode === "exact" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="exact">精确</button>
           <button type="button" class="${counts.searchMode === "fuzzy" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="fuzzy">模糊</button>
@@ -886,7 +886,7 @@
     if (autoOrganize && mode === "organize" && !state.scanTargets.get(path)) {
       return toast(`请先为 ${root.name} 选择目录整理目标`, true);
     }
-    if (autoOrganize && !skipConfirm && !(await confirmDialog(`将扫描 ${root.name} 并按每部电影/剧集自动整理；信息不完整的分组会跳过。`, { title: "开始自动整理？", okText: "开始整理" }))) return;
+    if (autoOrganize && !skipConfirm && !(await confirmDialog(`将扫描 ${root.name} 并按每部电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "开始自动整理？", okText: "开始整理" }))) return;
     const fast = state.scanFastRoots.has(path);
     const data = await api("/api/scan", {
       method: "POST",
@@ -913,7 +913,7 @@
     if (autoOrganize) {
       const missing = candidates.find((root) => (state.scanModes.get(root.path) || "organize") === "organize" && !state.scanTargets.get(root.path));
       if (missing) return toast(`请先为 ${missing.name} 选择目录整理目标`, true);
-      if (!(await confirmDialog(`将启动全部目录（最多 5 组）并按电影/剧集自动整理；信息不完整的分组会跳过。`, { title: "全部开始整理？", okText: "全部开始" }))) return;
+      if (!(await confirmDialog(`将启动全部目录（最多 5 组）并按电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "全部开始整理？", okText: "全部开始" }))) return;
     }
     const batch = candidates.slice(0, slots);
     for (const root of batch) {
@@ -943,7 +943,7 @@
         }
       }
     }
-    if (autoOrganize && !(await confirmDialog("将扫描并按每部电影/剧集自动整理；信息不完整的分组会跳过。", { title: "开始自动整理？", okText: "开始整理" }))) return;
+    if (autoOrganize && !(await confirmDialog("将扫描并按每部电影/电视剧自动整理；信息不完整的分组会跳过。", { title: "开始自动整理？", okText: "开始整理" }))) return;
     clearTimeout(state.pollTimer);
     state.items = [];
     state.scan = null;
@@ -1563,7 +1563,7 @@
     const release = representative.release || {};
     const title = match?.title || (candidates[0] && candidates[0].title) || basename(groupPath) || "未命名";
     const year = match?.year || release.year || "";
-    const type = match?.media_type === "tv" ? "剧集" : match?.media_type === "movie" ? "电影" : (release.media_type === "tv" ? "剧集" : "电影");
+    const type = match?.media_type === "tv" ? "电视剧" : match?.media_type === "movie" ? "电影" : (release.media_type === "tv" ? "电视剧" : "电影");
     const missingFields = Array.from(new Set(group.flatMap((item) => requiredMissing(item))));
     const score = match ? (missingFields.length ? "字段缺失" : Math.round((match.score || 0) * 100) + "%") : "";
     const poster = match && match.poster_url
@@ -1588,14 +1588,14 @@
         ? `待确认 · ${esc(candidates[0].title || "")} 等 ${candidates.length} 个候选`
         : "未匹配 · 可手动搜索";
     // Movies stay expanded: one movie can have multiple versions/files.
-    const autoCollapsed = !!(type === "剧集" && match && !missingFields.length && (match.score || 0) >= 0.999);
+    const autoCollapsed = !!(type === "电视剧" && match && !missingFields.length && (match.score || 0) >= 0.999);
     const rootPath = representative.rootPath || "";
     const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
     const autoState = state.autoStates[dirname(representative.path)] || null;
     let fileRows = "";
     if (!collapsed) {
-      if (type === "剧集") {
+      if (type === "电视剧") {
         const seasons = new Map();
         for (const item of group) {
           const key = effectiveSeason(item);
@@ -1644,7 +1644,7 @@
           </div>
           <div class="group-actions">
             ${group.some((item) => item.error) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
-            <button class="btn tiny ghost" data-group-action="match">${type === "剧集" ? "整剧匹配" : "匹配"}</button>
+            <button class="btn tiny ghost" data-group-action="match">${type === "电视剧" ? "整剧匹配" : "匹配"}</button>
             <button class="btn tiny ghost" data-group-action="media">信息</button>
           </div>
         </div>
@@ -1703,7 +1703,7 @@
     if (match) {
       tmdb = `<div class="tmdb-cell">
         ${match.poster_url ? `<img class="tmdb-poster" loading="lazy" src="${esc(posterSrc(match.poster_url, "w92"))}" alt="">` : `<div class="tmdb-poster"></div>`}
-        <div><div class="tt">${esc(match.title || "—")}</div><div class="ty">${esc(match.media_type === "tv" ? "剧集" : "电影")} · ${match.year || "—"} <span class="score">${Math.round((match.score || 0) * 100)}%</span></div></div>
+        <div><div class="tt">${esc(match.title || "—")}</div><div class="ty">${esc(match.media_type === "tv" ? "电视剧" : "电影")} · ${match.year || "—"} <span class="score">${Math.round((match.score || 0) * 100)}%</span></div></div>
       </div>`;
     } else if (candidates.length) {
       tmdb = `<div class="tmdb-cell"><div><div class="tt">待确认</div><div class="ty">${esc(candidates[0].title || "")} 等 ${candidates.length} 个候选</div></div></div>`;
@@ -1870,8 +1870,9 @@
     $("#match-year").value = override.year || match.year || release.year || "";
     const showScope = state.matchScope === "show";
     const seasonScope = state.matchScope === "season";
+    const groupLabel = (match.media_type || release.media_type) === "tv" ? "整剧匹配" : "本组匹配";
     $("#match-scope").textContent = showScope
-      ? `整剧匹配 · ${editedTargetCount} 个文件`
+      ? `${groupLabel} · ${editedTargetCount} 个文件`
       : seasonScope
         ? `单季匹配 · Season ${override.season || release.season || "?"} · ${editedTargetCount} 个文件`
         : "单文件匹配";
@@ -1899,7 +1900,7 @@
     try {
       const results = await api(url);
       if (!results.length) {
-        box.innerHTML = `<div class="hint">没有结果。可以换一个片名、去掉年份，或切换电影/剧集再试。</div>`;
+        box.innerHTML = `<div class="hint">没有结果。可以换一个片名、去掉年份，或切换电影/电视剧再试。</div>`;
         return;
       }
       box.innerHTML = results.map((item) => `
@@ -1907,7 +1908,7 @@
           ${item.poster_url ? `<img loading="lazy" src="${esc(posterSrc(item.poster_url, "w92"))}" alt="">` : `<div class="tmdb-poster"></div>`}
           <div style="min-width:0">
             <div class="mt">${esc(item.title)} <span class="muted">${item.year || ""}</span></div>
-            <div class="my">${esc(item.original_title || "")} · ${item.media_type === "tv" ? "剧集" : "电影"} · TMDB ${item.tmdb_id}</div>
+            <div class="my">${esc(item.original_title || "")} · ${item.media_type === "tv" ? "电视剧" : "电影"} · TMDB ${item.tmdb_id}</div>
             <div class="mo">${esc(item.overview || "")}</div>
           </div>
           <button class="btn tiny ghost" style="align-self:center">选它</button>
@@ -1934,7 +1935,7 @@
       box.innerHTML = `<div class="match-result" data-tmdb="${item.tmdb_id}" data-type="${esc(item.media_type)}">
         ${item.poster_url ? `<img loading="lazy" src="${esc(posterSrc(item.poster_url, "w92"))}" alt="">` : `<div class="tmdb-poster"></div>`}
         <div style="min-width:0"><div class="mt">${esc(item.title)} <span class="muted">${item.year || ""}</span></div>
-        <div class="my">${esc(item.original_title || "")} · ${item.media_type === "tv" ? "剧集" : "电影"} · TMDB ${item.tmdb_id}</div>
+        <div class="my">${esc(item.original_title || "")} · ${item.media_type === "tv" ? "电视剧" : "电影"} · TMDB ${item.tmdb_id}</div>
         <div class="mo">${esc(item.overview || "")}</div></div>
         <button class="btn tiny ghost" style="align-self:center">确认</button></div>`;
       box.querySelector(".match-result").addEventListener("click", () => chooseMatch(item));
@@ -1951,7 +1952,7 @@
     if (node) node.classList.add("selected");
     const selected = $("#match-selected");
     selected.classList.remove("hidden");
-    selected.innerHTML = `已选择：<strong>${esc(candidate.title)}</strong>（${candidate.media_type === "tv" ? "剧集" : "电影"}，${candidate.year || "年份未知"}）`;
+    selected.innerHTML = `已选择：<strong>${esc(candidate.title)}</strong>（${candidate.media_type === "tv" ? "电视剧" : "电影"}，${candidate.year || "年份未知"}）`;
     if (candidate.media_type === "tv" && !$("#match-type").value) $("#match-type").value = "tv";
   }
 
@@ -2275,7 +2276,7 @@
       $("#scan-target-field").classList.remove("hidden");
       return;
     }
-    if (!(await confirmDialog(`将按 ${groups.length} 组（电影/剧集）直接整理，共 ${paths.length} 个文件。`, { title: "确认直接整理？", okText: "开始整理" }))) return;
+    if (!(await confirmDialog(`将按 ${groups.length} 组（电影/电视剧）直接整理，共 ${paths.length} 个文件。`, { title: "确认直接整理？", okText: "开始整理" }))) return;
     const button = $("#btn-plan");
     setBusy(button, true, "整理中…");
     let renamed = 0;
@@ -2543,7 +2544,7 @@
         ${match.poster_url ? `<img loading="lazy" src="${esc(posterSrc(match.poster_url, "w154"))}" onerror="this.onerror=null;this.src='${esc(match.poster_url)}'" alt="">` : `<div class="tmdb-poster"></div>`}
         <div>
           <div class="tmdb-detail-title">${esc(match.title || "")} <span class="muted">${match.year || ""}</span></div>
-          <div class="tmdb-detail-meta">${esc(match.media_type === "tv" ? "剧集" : "电影")} · TMDB ${match.tmdb_id || "—"} · 匹配度 ${missingFields.length ? "字段缺失" : `${Math.round((match.score || 0) * 100)}%`}</div>
+          <div class="tmdb-detail-meta">${esc(match.media_type === "tv" ? "电视剧" : "电影")} · TMDB ${match.tmdb_id || "—"} · 匹配度 ${missingFields.length ? "字段缺失" : `${Math.round((match.score || 0) * 100)}%`}</div>
           ${(match.platforms || []).length ? `<div class="tmdb-detail-meta">播放平台：${esc(match.platforms.join(" / "))}</div>` : ""}
           <div class="tmdb-detail-meta">${esc(match.original_title || "")}</div>
           <div class="badge-row">${(match.genres || []).map((g) => `<span class="badge">${esc(g)}</span>`).join("")}${(match.origin_country || []).map((c) => `<span class="badge">${esc(c)}</span>`).join("")}</div>

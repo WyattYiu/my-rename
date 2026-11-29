@@ -432,3 +432,53 @@ def test_match_from_request_tries_both_types_without_media_type():
     assert error == ""
     assert match is not None and match.media_type == "tv"
     assert fake.calls == ["movie", "tv"]
+
+
+@pytest.mark.parametrize(
+    ("context", "media_type", "expected"),
+    [
+        # 澳门 MO 并入港台
+        ({"origin_country": ["MO"]}, "movie", ["电影", "港台电影"]),
+        ({"origin_country": ["MO"]}, "tv", ["电视剧", "港台剧"]),
+        ({"origin_country": ["MO"], "genres": ["动画"]}, "tv", ["动漫", "国漫"]),
+        ({"origin_country": ["MO"], "genres": ["动画"]}, "movie", ["动漫", "国漫"]),
+        ({"production_countries": ["MO"]}, "movie", ["电影", "港台电影"]),
+        (
+            {"origin_country": ["CN"], "production_countries": ["MO"],
+             "original_language": "cn"},
+            "tv", ["电视剧", "港台剧"],
+        ),
+        # 电影里的真人秀 / 脱口秀进综艺
+        ({"genres": ["真人秀"], "origin_country": ["CN"]}, "movie", ["综艺"]),
+        ({"genres": ["脱口秀"], "origin_country": ["US"]}, "movie", ["综艺"]),
+        ({"genre_ids": [10764], "origin_country": ["KR"]}, "movie", ["综艺"]),
+        # 纪录片 / 动画仍然优先
+        ({"genres": ["真人秀", "纪录"], "origin_country": ["CN"]}, "movie", ["纪录片"]),
+        ({"genres": ["动画", "真人秀"], "origin_country": ["JP"]}, "movie", ["动漫", "日漫"]),
+        # 普通电影不受影响
+        ({"genres": ["喜剧"], "origin_country": ["US"]}, "movie", ["电影", "欧美电影"]),
+    ],
+)
+def test_macau_and_movie_variety(context, media_type, expected):
+    from app.renamer import _category_parts
+    assert _category_parts(context, media_type) == expected
+
+
+@pytest.mark.parametrize(
+    ("context", "media_type", "expected"),
+    [
+        # 脱口秀电影：Comedy + TMDB keyword "stand-up comedy" → 综艺
+        ({"keywords": ["stand-up comedy"], "genres": ["喜剧"], "origin_country": ["US"]}, "movie", ["综艺"]),
+        ({"keywords": ["stand-up comedy"], "genres": ["喜剧"], "origin_country": ["CN"]}, "movie", ["综艺"]),
+        # 剧情片/纪录片不因为 keyword 被误判
+        ({"keywords": ["stand-up comedy"], "genres": ["剧情"], "origin_country": ["US"]}, "movie", ["电影", "欧美电影"]),
+        ({"keywords": ["stand-up comedy"], "genres": ["纪录"], "origin_country": ["US"]}, "movie", ["纪录片"]),
+        # TV 脱口秀专场同样适用
+        ({"keywords": ["stand-up comedy"], "genres": ["喜剧"], "show_type": "Scripted", "origin_country": ["US"]}, "tv", ["综艺"]),
+        # 普通喜剧电影不触发
+        ({"genres": ["喜剧"], "origin_country": ["US"]}, "movie", ["电影", "欧美电影"]),
+    ],
+)
+def test_standup_movie_variety(context, media_type, expected):
+    from app.renamer import _category_parts
+    assert _category_parts(context, media_type) == expected

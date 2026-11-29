@@ -5,6 +5,7 @@ __pycache__/
 data/
 tests/
 docs/
+screenshots/
 *.md
 !README.md
 docker-compose*.yml
