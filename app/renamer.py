@@ -1381,7 +1381,12 @@ def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) ->
                         os.rmdir(directory)
                     except OSError:
                         pass
-                results.append({**op, "result": "restored"})
+                entry = {**op, "result": "restored"}
+                if "未备份" in str(op.get("reason") or ""):
+                    # P2#10: 该行当初以覆盖方式整理，被替换的旧目标文件
+                    # 没有备份——撤销只能还原新文件，旧内容无法恢复。
+                    entry["warning"] = "此行曾覆盖已有目标文件，被替换的旧文件未备份，无法恢复"
+                results.append(entry)
                 db.update_operation_status(op["id"], "undone", "")
             except OSError as exc:
                 results.append({**op, "result": "error", "error": str(exc)})
@@ -1396,5 +1401,6 @@ def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) ->
             "conflict": sum(1 for r in results if r.get("result") == "conflict"),
             "missing": sum(1 for r in results if r.get("result") == "missing"),
             "error": sum(1 for r in results if r.get("result") == "error"),
+            "unrecoverable": sum(1 for r in results if r.get("warning")),
         },
     }

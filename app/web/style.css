@@ -296,6 +296,7 @@ tbody tr:hover td { background: rgba(255,255,255,.018); }
 .badge.web { color: #93c5fd; border-color: rgba(147,197,253,.28); background: rgba(147,197,253,.08); }
 .badge.codec { color: #86efac; border-color: rgba(134,239,172,.28); background: rgba(134,239,172,.07); }
 .badge.err { color: var(--danger); border-color: rgba(251,113,133,.25); background: rgba(251,113,133,.06); }
+.badge.warn { color: var(--gold); border-color: rgba(251,191,36,.28); background: rgba(251,191,36,.07); }
 .ident .t { font-weight: 600; }
 .ident .m { color: var(--muted-2); font-size: 11px; margin-top: 2px; }
 .tmdb-cell { display: flex; align-items: center; gap: 9px; min-width: 165px; }
@@ -353,6 +354,7 @@ details.probe-card > .probe-card-body { padding: 22px; }
 .hdr-panel .sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
 .warnbox { border: 1px solid rgba(251,191,36,.25); background: rgba(251,191,36,.05); color: #f3d58e; border-radius: 10px; padding: 10px 13px; font-size: 12px; margin: 10px 0; }
 .errtxt { color: var(--danger); font-size: 12px; }
+.warntxt { color: var(--gold); font-size: 12px; }
 pre.json { background: #070a10; border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow: auto; max-height: 360px; font-size: 10.5px; color: #9fb0c9; }
 details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 
@@ -452,6 +454,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .result-item .st { font-weight: 600; }
 .st.renamed, .st.would_rename { color: var(--ok); }
 .st.error, .st.conflict { color: var(--danger); }
+.st.renamed.warn { color: var(--gold); }
 .st.same, .st.skipped { color: var(--muted); }
 
 /* ------------------------------------------------------------------ toast */
@@ -677,6 +680,8 @@ body.has-selection .toast-wrap { bottom: 70px; }
 .badge.status.done { color: var(--ok, #34d399); }
 .badge.status.skipped { color: var(--warn, #fbbf24); }
 .badge.status.error { color: var(--danger, #f87171); }
+.badge.status.conflict, .file-status.conflict { color: var(--gold); border-color: rgba(251,191,36,.35); }
+.group-file .badge.warn { margin-left: 8px; }
 
 /* Season match actions */
 .season-head td { display: flex; align-items: center; gap: 8px; }
@@ -883,6 +888,7 @@ body.has-selection .toast-wrap { bottom: 70px; }
 @media (max-width: 640px) { .scan-tabs { width: 100%; } .scan-tab { flex: 1; text-align: center; } .category-tabs .scan-tab { flex: 1 1 calc(33.333% - 6px); } }
 
 .probe-alert { margin: 8px 0 2px; padding: 8px 11px; border: 1px solid rgba(248,113,113,.42); border-radius: 8px; background: rgba(248,113,113,.1); color: #fca5a5; font-size: 11px; line-height: 1.5; }
+.probe-alert.warn { border-color: rgba(251,191,36,.42); background: rgba(251,191,36,.08); color: var(--gold); }
 .probe-alert.hidden { display: none; }
 
 .log-line.error { color: #fca5a5; background: rgba(248,113,113,.12); border-radius: 3px; padding: 1px 4px; }

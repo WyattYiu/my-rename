@@ -35,6 +35,8 @@
     failureReportItems: [],
     appliedPaths: new Set(),
     autoStates: {},
+    itemIssues: {},
+    restartLost: {},
     scanSort: "seen_desc",
     scanTabsByRoot: new Map(),
     scanCategoryByRoot: new Map(),
@@ -516,7 +518,14 @@
     try {
       const data = await api(`/api/history/${batchId}/undo`, { method: "POST" });
       await restoreUndoneToScan(data);
-      toast(`已撤销：还原 ${data.summary?.restored || 0} 项`);
+      const restored = Number((data.summary || {}).restored || 0);
+      const unrecoverable = Number((data.summary || {}).unrecoverable || 0);
+      if (unrecoverable > 0) {
+        // 曾覆盖目标文件的条目，旧文件已不存在，无法随撤销恢复。
+        toast(`已还原 ${restored} 项；其中 ${unrecoverable} 项曾覆盖目标文件，旧文件无法恢复`, true);
+      } else {
+        toast(`已撤销：还原 ${restored} 项`);
+      }
       await loadStatus();
       await renderHistory();
     } catch (error) {
@@ -712,6 +721,7 @@
         </div>
         ${task ? `<div class="root-progress"><div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
         <div class="probe-alert ${task && task.alert ? "" : "hidden"}">${esc(task && task.alert || "")}</div>
+        ${state.restartLost && state.restartLost[root.path] ? `<div class="probe-alert warn">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}
         ${collapsed ? "" : rootControlsHtml(root.path)}
         <div class="root-results ${collapsed ? "hidden" : ""}" data-root-results="${esc(root.path)}"></div>
       </div>`;
@@ -978,7 +988,7 @@
         const first = group[0];
         if (first) {
           if (groupAction.dataset.groupAction === "reprobe") {
-            reprobePaths(group.filter((item) => item.error).map((item) => item.path))
+            reprobePaths(group.filter((item) => item.error || state.itemIssues[item.path]).map((item) => item.path))
               .catch((error) => toast(error.message, true));
             return;
           }
@@ -1104,7 +1114,7 @@
         <span class="name" title="${esc(task.path)}">${esc(task.name)} <span class="muted">· ${task.mode === "organize" ? "目录整理" : "原地"}</span></span>
         <span class="bar"><i style="width:${pct}%"></i></span>
         <span class="muted">${task.done || 0}/${task.total || 0}</span>
-      </div>${task.error ? `<div class="errtxt" style="font-size:10px">${esc(task.error)}</div>` : ""}`;
+      </div>${task.error ? `<div class="errtxt" style="font-size:10px">${esc(task.error)}</div>` : ""}${state.restartLost && state.restartLost[task.path] ? `<div class="probe-alert warn" style="font-size:10px">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}`;
     }).join("");
   }
 
@@ -1120,6 +1130,7 @@
       state.selected.delete(path);
       deleteOverride(path);
       state.reprobePaths.delete(path);
+      if (state.itemIssues) delete state.itemIssues[path];
     }
     for (const key of Object.keys(state.autoStates)) {
       if (key === rootPath || key.startsWith(rootPath + "/")) delete state.autoStates[key];
@@ -1166,6 +1177,8 @@
     });
     state.forceRescan.delete(path);
     saveScanConfig();
+    // 重新扫描成功启动后，清除服务重启导致的中间状态丢失标记。
+    if (state.restartLost) delete state.restartLost[path];
     const task = {
       jobId: data.job_id, name: root.name, path, mode, auto: autoOrganize,
       targetRoot: state.scanTargets.get(path) || "",
@@ -1241,7 +1254,12 @@
           task.partialCount = partial.total || task.partialItems.length;
           task.autoStates = partial.auto_states || {};
           task.itemStates = partial.item_states || {};
+          task.itemIssues = partial.item_issues || {};
           task.scanStage = partial.scan_stage || "";
+          // 服务重启导致内存态丢失时标记该媒体库，卡片提示用户重新扫描。
+          if (partial.restart_lost === true && !(partial.items || []).length) {
+            state.restartLost[task.path] = true;
+          }
           if (fresh.length || JSON.stringify(task.autoStates) !== previousStates) partialChanged = true;
         }
       }));
@@ -1270,6 +1288,7 @@
               item.autoStatus = (task.itemStates || {})[item.path] || "";
             }
             Object.assign(states, task.autoStates || {});
+            Object.assign(state.itemIssues, task.itemIssues || {});
           }
           state.autoStates = states;
           const stats = {
@@ -1316,6 +1335,8 @@
         const task = done[index];
         if (task) task.result = result;
         Object.assign(state.autoStates, result.auto_states || {});
+        // 闸门失败时后端会给缺字段/无法定位的文件写 item_issues，同步合并展示。
+        Object.assign(state.itemIssues, result.item_issues || {});
         for (const item of result.items || []) item.autoStatus = (result.item_states || {})[item.path] || "";
         for (const item of result.items || []) {
           if (!seen.has(item.path)) {
@@ -1348,6 +1369,11 @@
           Object.assign(state.autoStates, partial.auto_states || {});
           task.autoStates = partial.auto_states || {};
           task.itemStates = partial.item_states || {};
+          task.itemIssues = partial.item_issues || {};
+          Object.assign(state.itemIssues, task.itemIssues);
+          if (partial.restart_lost === true && !(partial.items || []).length) {
+            state.restartLost[task.path] = true;
+          }
           task.scanStage = partial.scan_stage || "";
         } catch (_) {}
       }
@@ -1577,7 +1603,7 @@
     return mediaType === "tv" ? "tv" : "movie";
   }
 
-  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error", "skipped"]);
+  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error", "conflict", "skipped"]);
 
   function groupStatusBucket(group, running) {
     if (groupOrganized(group)) return "done";
@@ -1596,9 +1622,25 @@
   }
 
   function groupOrganized(group) {
-    const first = group[0] || {};
-    const auto = state.autoStates[dirname(first.path || "")];
-    return (group.length > 0 && group.every(itemOrganized)) || DONE_STATUSES.has((auto && auto.status) || "");
+    if (group.length > 0 && group.every(itemOrganized)) return true;
+    // 跨季合并组会覆盖多个目录（Season 1/2/…），只有每个目录都已整理才算完成。
+    const statuses = groupBackendStatuses(group);
+    return statuses.length > 0 && statuses.every((status) => DONE_STATUSES.has(status) || status === "skipped");
+  }
+
+  // 收集组内所有 item 所属目录（去重）的后端组状态，跨季组不再只看第一集目录。
+  function groupBackendStatuses(group) {
+    const dirs = new Set();
+    for (const item of group) {
+      const dir = dirname(item.path || "");
+      if (dir) dirs.add(dir);
+    }
+    const statuses = [];
+    for (const dir of dirs) {
+      const auto = (state.autoStates || {})[dir];
+      if (auto && auto.status) statuses.push(auto.status);
+    }
+    return statuses;
   }
 
   function groupTitleFor(group) {
@@ -1624,8 +1666,18 @@
   }
 
   function groupStatusFor(group) {
-    const auto = (state.autoStates || {})[dirname(group[0].path)];
-    if (auto && auto.status) return auto.status;
+    const statuses = groupBackendStatuses(group);
+    if (statuses.length) {
+      // 聚合规则：进行中优先展示；全部终态（done/skipped）才算完成；
+      // 异常态按 conflict > incomplete > probe_error > error > review 取最严重的一个。
+      if (statuses.includes("organizing")) return "organizing";
+      if (statuses.includes("queued")) return "queued";
+      if (statuses.every((status) => status === "done" || status === "skipped")) return "done";
+      for (const status of ["conflict", "incomplete", "probe_error", "error", "review"]) {
+        if (statuses.includes(status)) return status;
+      }
+      return statuses[0];
+    }
     return group.every((item) => !!item.match) ? "matched" : "review";
   }
 
@@ -1815,8 +1867,8 @@
 
   function statusText(status) {
     return ({
-      organizing: "整理中", queued: "已确认待整理", done: "已整理", skipped: "已跳过", review: "待确认", incomplete: "待补全", probe_error: "探测异常", error: "整理失败",
-      recognized: "已识别", probing: "探测中", recognizing: "识别中",
+      organizing: "整理中", queued: "已确认待整理", done: "已整理", skipped: "已跳过", review: "待确认", incomplete: "待补全", probe_error: "探测异常", error: "整理失败", conflict: "目标冲突",
+      recognized: "已识别", probing: "探测中",
     })[status] || status || "";
   }
 
@@ -1880,16 +1932,21 @@
         : "未匹配 · 可手动搜索";
     // Movies stay expanded: one movie can have multiple versions/files.
     const autoCollapsed = !!(isTv && match && !missingFields.length && (match.score || 0) >= 0.999);
-    const rootPath = representative.rootPath || "";
+    const rootPath = representative.rootPath || (group[0] && group[0].rootPath) || "";
     const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
     const autoState = state.autoStates[dirname(representative.path)] || null;
+    // 跨季合并组覆盖多个目录：徽标状态按目录聚合，而不是只看第一集所在目录。
+    const autoStatus = groupBackendStatuses(group).length ? groupStatusFor(group) : (autoState && autoState.status) || "";
     const autoProgress = autoState
       && (autoState.status === "probing" || autoState.status === "organizing")
       && autoState.total
       ? ` ${Math.min(autoState.done || 0, autoState.total)}/${autoState.total}`
       : "";
     const autoCurrent = autoState && autoState.current ? autoState.current : "";
+    // 所属媒体库的扫描任务暂停时，探测中/整理中文案追加提示。
+    const rootTask = state.scanTasks.find((task) => task.path === rootPath);
+    const pausedHint = rootTask && rootTask.paused && (autoStatus === "probing" || autoStatus === "organizing") ? "（已暂停）" : "";
     const organized = groupOrganized(group);
 
     // Group seasons once: the header badge and the expanded body must agree.
@@ -1950,10 +2007,10 @@
             <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${seasonText ? `${esc(seasonText)} · ` : ""}${countText}</span></div>
             <div class="group-meta">${matchLine}</div>
             <div class="group-path copyable" data-copy="${esc(groupPath)}" data-copy-label="路径" title="点击复制路径">${esc(groupPath)}</div>
-            <div class="badge-row">${badges.join("")}${autoState ? `<span class="badge status ${esc(autoState.status)}" title="${esc(autoCurrent)}">${statusText(autoState.status)}${esc(autoProgress)}</span>` : (!representative.error ? "" : `<span class="badge err">探测异常</span>`)}</div>
+            <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
-            ${group.some((item) => item.error) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
+            ${group.some((item) => item.error || state.itemIssues[item.path]) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
             <button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>
             <button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>
             <button class="btn tiny ghost" data-group-action="media">信息</button>
@@ -1969,17 +2026,19 @@
     const same = newName === item.name;
     const oldDir = dirname(item.path);
     const newDir = item.proposed_folder || (newName ? oldDir : "");
+    // 扫描闸门失败的补全提示（后端 item_issues），与 item.error 一样可重新探测。
+    const issue = (state.itemIssues || {})[item.path];
     return `<tr class="group-file ${seasonFile ? "season-file" : ""}${alt ? " alt" : ""}" data-path="${esc(item.path)}">
       <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
       <td colspan="6">
         <div class="file-lines">
-          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}</div>
+          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}</div>
           <div class="file-name-line new ${same ? "same" : ""}"><span class="fl-label">新文件名：</span>${newName ? `<span class="copyable" data-copy="${esc(newName)}" data-copy-label="新文件名" title="点击复制新文件名">${esc(newName)}</span>` : `<span class="muted">需要 TMDB 匹配</span>`}</div>
           <div class="file-target-line"><span class="fl-label">新目录：</span>${newDir ? `<span class="copyable" data-copy="${esc(newDir)}" data-copy-label="新目录" title="点击复制新目录">${esc(newDir)}</span>` : `<span class="muted">待定</span>`}</div>
           <div class="file-path-line"><span class="fl-label">原目录：</span><span class="copyable" data-copy="${esc(oldDir)}" data-copy-label="原目录" title="点击复制原目录">${esc(oldDir)}</span><span class="file-time">${item.mtime ? fmtDate(item.mtime) : ""}</span></div>
         </div>
       </td>
-      <td class="col-act">${hideActions ? "" : `${item.error ? `<button class="btn ghost" data-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${state.reprobePaths.has(item.path) ? "探测中…" : "重探"}</button>` : ""}<button class="btn ghost" data-action="match">匹配</button><button class="btn ghost" data-action="media">信息</button>`}</td>
+      <td class="col-act">${hideActions ? "" : `${item.error || issue ? `<button class="btn ghost" data-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${state.reprobePaths.has(item.path) ? "探测中…" : "重探"}</button>` : ""}<button class="btn ghost" data-action="match">匹配</button><button class="btn ghost" data-action="media">信息</button>`}</td>
     </tr>`;
   }
 
@@ -2228,6 +2287,8 @@
           row.error = "";
           row.autoStatus = row.match ? "recognized" : "review";
           await refreshProposed(row);
+          // 重新探测成功后清除该文件的补全提示（item_issues）。
+          if (state.itemIssues) delete state.itemIssues[path];
           ok += 1;
           toast(`重新探测 ${index + 1}/${unique.length}：${row.name}`);
         } catch (error) {
@@ -2263,7 +2324,13 @@
     if (!first) return "noop";
     const task = state.scanTasks.find((entry) =>
       entry.path === first.rootPath && ["queued", "running"].includes(entry.status));
-    const groupKey = dirname(paths[0]);
+    // 跨季合并组覆盖多个目录：按 dirname 拆分，每个目录单独提交一次队列请求。
+    const dirGroups = new Map();
+    for (const path of paths) {
+      const dir = dirname(path);
+      if (!dirGroups.has(dir)) dirGroups.set(dir, []);
+      dirGroups.get(dir).push(path);
+    }
     const items = paths.map((path) => {
       const row = state.items.find((entry) => entry.path === path) || {};
       const override = state.overrides.get(path) || {};
@@ -2283,7 +2350,9 @@
     const targetRoot = (task && task.targetRoot) || state.scanTargets.get(first.rootPath) || "";
 
     const mark = (status) => {
-      state.autoStates[groupKey] = { status, total: paths.length };
+      for (const [dir, dirPaths] of dirGroups) {
+        state.autoStates[dir] = { status, total: dirPaths.length };
+      }
       paths.forEach((path) => {
         const row = state.items.find((entry) => entry.path === path);
         if (row) row.autoStatus = status;
@@ -2294,22 +2363,37 @@
     mark("queued");
 
     if (task && task.auto) {
+      // 每个目录单独入队；任一目录失败视为整体失败，全部成功才返回 queued。
+      let scanEnded = false;
+      let queuedCount = 0;
       try {
-        await api(`/api/jobs/${task.jobId}/queue`, { method: "POST", body: { items, defer } });
-        mark("queued");
-        toast(defer ? "已确认，等本组识别完成后整理" : "已确认，加入整理队列");
-        return "queued";
-      } catch (error) {
-        // The scan may have just finished; fall through to a direct group apply.
-        if (/已在整理队列|已整理/.test(error.message || "")) {
-          toast("该分组已在整理队列或已整理");
+        for (const [dir, dirPaths] of dirGroups) {
+          const dirItems = items.filter((item) => dirname(item.path) === dir);
+          try {
+            await api(`/api/jobs/${task.jobId}/queue`, { method: "POST", body: { items: dirItems, defer } });
+            queuedCount += 1;
+          } catch (error) {
+            // The scan may have just finished; fall through to a direct group apply.
+            if (/已在整理队列|已整理/.test(error.message || "")) {
+              queuedCount += 1;
+              continue;
+            }
+            if (/扫描任务已结束|已结束/.test(error.message || "")) {
+              scanEnded = true;
+              break;
+            }
+            throw error;
+          }
+        }
+        if (!scanEnded) {
+          mark("queued");
+          toast(defer ? "已确认，等本组识别完成后整理" : "已确认，加入整理队列");
           return "queued";
         }
-        if (!/扫描任务已结束|已结束/.test(error.message || "")) {
-          mark("error");
-          toast("加入整理队列失败：" + error.message, true);
-          return "error";
-        }
+      } catch (error) {
+        mark("error");
+        toast(`加入整理队列失败（${basename(first.path)} 所在目录等 ${dirGroups.size - queuedCount} 个目录）：` + error.message, true);
+        return "error";
       }
     }
 
@@ -2332,12 +2416,14 @@
       try {
         const p = await api(`/api/apply-progress/${progressId}`);
         if (p && p.status === "organizing") {
-          state.autoStates[groupKey] = {
-            status: "organizing",
-            done: p.done || 0,
-            total: p.total || paths.length,
-            current: p.current || "",
-          };
+          for (const [dir, dirPaths] of dirGroups) {
+            state.autoStates[dir] = {
+              status: "organizing",
+              done: p.done || 0,
+              total: p.total || dirPaths.length,
+              current: p.current || "",
+            };
+          }
           paths.forEach((path) => {
             const row = state.items.find((entry) => entry.path === path);
             if (row) row.autoStatus = "organizing";
@@ -2356,6 +2442,11 @@
       });
       stopProgress();
       if (!data.ok) {
+        if (data.reason === "conflict") {
+          mark("conflict");
+          toast("目标位置已存在同名文件——请展开该组点「整理本组」，在预览中选择覆盖或保留");
+          return "error";
+        }
         mark(data.reason === "incomplete" ? "incomplete" : "error");
         toast(data.reason === "incomplete" ? "信息不完整，请补全必要字段" : "整理未执行", true);
         return "error";
@@ -2371,7 +2462,9 @@
           row.autoStatus = "done";
         }
       });
-      state.autoStates[groupKey] = { status: "done", total: paths.length };
+      for (const [dir, dirPaths] of dirGroups) {
+        state.autoStates[dir] = { status: "done", total: dirPaths.length };
+      }
       renderItems();
       updateSelection();
       toast("已确认并完成整理");
@@ -2761,7 +2854,6 @@
                 .filter((row) => row.result === "renamed")
                 .map((row) => row.source)
             );
-            const groupKey = sources[0] ? dirname(sources[0]) : "";
             renamed.forEach((path) => {
               deleteOverride(path);
               state.appliedPaths.add(path);
@@ -2771,10 +2863,13 @@
                 row.autoStatus = "done";
               }
             });
-            if (groupKey) {
-              state.autoStates[groupKey] = {
-                status: sources.every((path) => renamed.has(path)) ? "done" : "incomplete",
-                total: sources.length,
+            // 跨季组覆盖多个目录：按目录分别标记整理结果，聚合状态才准确。
+            const dirs = new Set(sources.map((path) => dirname(path)).filter(Boolean));
+            for (const dir of dirs) {
+              const dirSources = sources.filter((path) => dirname(path) === dir);
+              state.autoStates[dir] = {
+                status: dirSources.every((path) => renamed.has(path)) ? "done" : "incomplete",
+                total: dirSources.length,
               };
             }
           }
@@ -2823,8 +2918,8 @@
         ${(result.cleaned_dirs || []).length ? `<span class="chip">清理空目录<strong>${result.cleaned_dirs.length}</strong></span>` : ""}
       </div>
       <div class="result-list">${(result.results || []).map((row) => `
-        <div class="result-item"><div class="st ${esc(row.result)}">${esc(resultLabel(row.result))}</div>
-        <div>${esc(basename(row.target))}${row.error ? `<div class="errtxt">${esc(row.error)}</div>` : ""}</div></div>`).join("") || `<div class="empty">没有结果</div>`}</div>
+        <div class="result-item"><div class="st ${esc(row.result)}${row.result === "renamed" && row.error ? " warn" : ""}">${esc(resultLabel(row.result))}</div>
+        <div>${esc(basename(row.target))}${row.error ? `<div class="${row.result === "renamed" ? "warntxt" : "errtxt"}">${esc(row.error)}</div>` : ""}</div></div>`).join("") || `<div class="empty">没有结果</div>`}</div>
       ${dryRun ? `<div class="hint" style="margin-top:10px">这是预览，没有对云盘做任何修改。核对无误后勾选下方确认项，再点「执行」即可。</div>` : ""}`;
   }
 
@@ -3742,14 +3837,20 @@
             task.partialCount = partial.total || task.partialItems.length;
             task.autoStates = partial.auto_states || {};
             task.itemStates = partial.item_states || {};
+            task.itemIssues = partial.item_issues || {};
             task.scanStage = partial.scan_stage || "";
             Object.assign(autoStates, task.autoStates);
+            Object.assign(state.itemIssues, task.itemIssues);
+            if (partial.restart_lost === true && !task.partialItems.length) {
+              state.restartLost[meta.root] = true;
+            }
           } catch (_) {}
         } else if (job.status === "done") {
           try {
             const payload = await api(`/api/jobs/${job.id}/result`);
             task.result = payload.result || null;
             Object.assign(autoStates, (task.result && task.result.auto_states) || {});
+            Object.assign(state.itemIssues, (task.result && task.result.item_issues) || {});
           } catch (_) {}
         }
         tasks.push(task);

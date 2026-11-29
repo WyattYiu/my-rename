@@ -693,6 +693,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         partial: list[dict] = []
         auto_states: dict[str, dict] = {}
         item_states: dict[str, str] = {}
+        item_issues: dict[str, str] = {}
         job_holder: dict = {}
         manual_queue: list = []
 
@@ -785,17 +786,28 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     with stats_lock:
                         auto_stats["skipped"] += 1
                         auto_states[group_key] = {"status": "incomplete", "total": total}
+                        # P1#6: 标记出具体是哪些文件缺字段/无法定位，
+                        # 让 UI 能在待处理页签里逐文件引导补全/重探。
+                        op_sources = {op.get("source") for op in plan_data.get("ops", [])}
+                        warnings = plan_data.get("warnings") or []
                         for request in requests:
                             item_states[request["path"]] = "incomplete"
+                            if request["path"] in op_sources:
+                                continue
+                            basename = posixpath.basename(request["path"])
+                            reasons = [w for w in warnings if basename and basename in w]
+                            if reasons:
+                                item_issues[request["path"]] = "；".join(reasons[:2])
                     return
                 ok_ops = [op for op in plan_data.get("ops", []) if op.get("status") == "ok"]
                 if not ok_ops:
                     with stats_lock:
                         if int(summary.get("conflict", 0)) > 0:
-                            auto_stats["failed"] += 1
-                            auto_states[group_key] = {"status": "error", "total": total}
+                            # 专属状态：目标重名冲突不是系统故障，用户可在
+                            # 预览弹窗里选择覆盖/保留策略后重新执行。
+                            auto_states[group_key] = {"status": "conflict", "total": total}
                             for request in requests:
-                                item_states[request["path"]] = "error"
+                                item_states[request["path"]] = "conflict"
                         elif int(summary.get("same", 0)) >= total:
                             auto_stats["ok"] += 1
                             auto_states[group_key] = {"status": "done", "total": total}
@@ -863,6 +875,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 worker_tmdb = _make_tmdb(snapshot, db)
                 try:
                     while True:
+                        # 暂停时手动整理队列同样暂停（避免暂停期间继续消耗 CD2）。
+                        job = job_holder.get("job")
+                        pause_event = job.pause_event if job is not None else None
+                        if pause_event is not None:
+                            while not pause_event.is_set():
+                                if cancel_event.is_set():
+                                    break
+                                time.sleep(0.5)
                         entry = None
                         with queue_lock:
                             if manual_queue:
@@ -1014,6 +1034,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     result["auto"] = auto_stats
                     result["auto_states"] = auto_states
                     result["item_states"] = item_states
+                    result["item_issues"] = item_issues
                 return result
             finally:
                 scan_finished.set()
@@ -1040,6 +1061,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         db.set_job_meta(job.id, job.meta)
         job.auto_states = auto_states
         job.item_states = item_states
+        job.item_issues = item_issues
         job.manual_queue = manual_queue
         return {"job_id": job.id, "root": root_path}
 
@@ -1063,6 +1085,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             live = jobs.jobs.get(job_id)
             auto_states = dict(live.auto_states) if live else {}
             item_states = dict(live.item_states) if live else {}
+            item_issues = dict(live.item_issues) if live else {}
         all_items = jobs.partial(job_id) or []
         return {
             "id": job_id, "status": job["status"],
@@ -1070,6 +1093,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "total": len(all_items),
             "auto_states": auto_states,
             "item_states": item_states,
+            "item_issues": item_issues,
+            # 服务重启后内存态丢失（partial/auto_states/item_states 为空）：
+            # 前端据此提示该库需要重新扫描，而不是静默清空。
+            "restart_lost": live is None and job["status"] in ("running", "cancelled"),
             "scan_stage": live.scan_stage if live else "",
         }
 
