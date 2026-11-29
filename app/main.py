@@ -759,17 +759,20 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 # organizes when every file is recognized and field-complete.
                 return collect_group_requests(group_items, override, mode)
 
-            def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock):
+            def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
+                """partial=True: 手动队列只提交了组内部分文件——只更新这些
+                文件的状态，不覆写整组（整组的判定留给 on_group_done）。"""
                 job = job_holder.get("job")
                 if job is not None:
                     job.scan_stage = "organizing"
                 with stats_lock:
-                    auto_states[group_key] = {
-                        "status": "organizing",
-                        "done": 0,
-                        "total": total,
-                        "current": "",
-                    }
+                    if not partial:
+                        auto_states[group_key] = {
+                            "status": "organizing",
+                            "done": 0,
+                            "total": total,
+                            "current": "",
+                        }
                     for request in requests:
                         item_states[request["path"]] = "organizing"
                 plan_data = (
@@ -833,15 +836,24 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     log.exception("auto group apply failed")
                     return
                 with stats_lock:
+                    renamed_paths = {
+                        entry.get("source") for entry in result.get("results") or []
+                        if entry.get("result") == "renamed" and entry.get("source")
+                    }
+                    processed_paths.update(renamed_paths)
                     auto_stats["ok"] += 1
                     auto_stats["renamed"] += int(result.get("summary", {}).get("renamed", 0))
                     auto_stats["cleaned"] += len(result.get("cleaned_dirs") or [])
-                    auto_states[group_key] = {"status": "done", "total": total}
-                    for request in requests:
-                        item_states[request["path"]] = "done"
-                    for entry in result.get("results") or []:
-                        if entry.get("result") == "renamed":
-                            processed_paths.add(entry.get("source"))
+                    if partial:
+                        for request in requests:
+                            if request["path"] in renamed_paths:
+                                item_states[request["path"]] = "done"
+                        # 组级状态回落到文件聚合，等 on_group_done 全组判定
+                        auto_states.pop(group_key, None)
+                    else:
+                        auto_states[group_key] = {"status": "done", "total": total}
+                        for request in requests:
+                            item_states[request["path"]] = "done"
 
             def on_item_inner(item):
                 on_item(item)
@@ -873,6 +885,13 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 with stats_lock:
                                     status = (auto_states.get(key) or {}).get("status")
                                 if status in ("done", "organizing"):
+                                    # 组已处理完毕：这批迟到条目不再整理，
+                                    # 也不能把 item_states 永久留在 queued。
+                                    with stats_lock:
+                                        for item in entry["items"]:
+                                            path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+                                            if path and item_states.get(path) in ("queued", "organizing"):
+                                                item_states[path] = "recognized"
                                     continue
                                 items = stored or entry["items"]
                             else:
@@ -883,6 +902,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                             process_requests(
                                 requests, len(requests), key,
                                 worker_runner, worker_tmdb, stats_lock,
+                                partial=True,
                             )
                             continue
                         if cancel_event.is_set():
@@ -909,31 +929,45 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 override = group_override(entry["items"])
                                 manual_queue.pop(index)
                                 break
+                # P0#2: 已在此前手动整理成功（并移走）的文件不参与本次
+                # 整组闸门——否则它们会被记为"源文件缺失"，整组错误地
+                # 变成 incomplete，而实际上它们已经整理完成。
+                remaining = [
+                    item for item in group_items
+                    if getattr(item, "path", "") not in processed_paths
+                ]
+                if not remaining:
+                    # 整组所有文件都已在此前手动整理完成
+                    with stats_lock:
+                        auto_states[group_key] = {"status": "done", "total": len(group_items)}
+                        for item in group_items:
+                            item_states[item.path] = "done"
+                    return
                 if not payload.auto_organize:
                     auto_states[group_key] = {"status": "recognized", "total": len(group_items)}
                     return
                 auto_stats["groups"] += 1
-                if any(item.error and item.media is None for item in group_items):
+                if any(item.error and item.media is None for item in remaining):
                     auto_stats["failed"] += 1
-                    auto_states[group_key] = {"status": "probe_error", "total": len(group_items)}
-                    for item in group_items:
+                    auto_states[group_key] = {"status": "probe_error", "total": len(remaining)}
+                    for item in remaining:
                         item_states[item.path] = "probe_error"
                     return
-                unmatched = any(item.match is None for item in group_items)
+                unmatched = any(item.match is None for item in remaining)
                 if unmatched and not (override and override.get("tmdb_id")):
                     auto_stats["skipped"] += 1
-                    auto_states[group_key] = {"status": "review", "total": len(group_items)}
-                    for item in group_items:
+                    auto_states[group_key] = {"status": "review", "total": len(remaining)}
+                    for item in remaining:
                         item_states[item.path] = "review"
                     return
-                requests = group_requests(group_items, override)
+                requests = group_requests(remaining, override)
                 if not requests:
                     auto_stats["skipped"] += 1
-                    auto_states[group_key] = {"status": "review", "total": len(group_items)}
-                    for item in group_items:
+                    auto_states[group_key] = {"status": "review", "total": len(remaining)}
+                    for item in remaining:
                         item_states[item.path] = "review"
                     return
-                process_requests(requests, len(requests), group_key, runner, tmdb, stats_lock)
+                process_requests(requests, len(remaining), group_key, runner, tmdb, stats_lock)
 
             try:
                 mode = "organize" if payload.mode == "organize" else "inplace"
@@ -1365,7 +1399,15 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @app.post("/api/history/{batch_id}/undo")
     def history_undo(batch_id: str):
-        return undo_batch(batch_id, db, settings)
+        result = undo_batch(batch_id, db, settings)
+        # P0#1: 撤销成功后回写扫描任务的结果状态，否则刷新页面时
+        # restoreLastScan 会把已还原的文件重新显示为「已整理」。
+        sources = {
+            r.get("source") for r in result.get("results") or []
+            if r.get("result") == "restored" and r.get("source")
+        }
+        jobs.mark_sources_undone(sources)
+        return result
 
     return app
 

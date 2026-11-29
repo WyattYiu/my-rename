@@ -173,6 +173,30 @@ class Database:
             )
         conn.commit()
 
+    def scan_job_results(self) -> list[tuple[str, dict]]:
+        """All persisted scan-job results (for post-restart undo writeback)."""
+        conn = self.connection()
+        rows = conn.execute(
+            "SELECT id, result FROM jobs WHERE kind='scan' AND status='done' AND result IS NOT NULL"
+        ).fetchall()
+        out: list[tuple[str, dict]] = []
+        for job_id, result_json in rows:
+            try:
+                data = json.loads(result_json)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict):
+                out.append((str(job_id), data))
+        return out
+
+    def save_job_result(self, job_id: str, result: dict) -> None:
+        conn = self.connection()
+        conn.execute(
+            "UPDATE jobs SET result=?, updated_at=? WHERE id=?",
+            (json.dumps(result, ensure_ascii=False), time.time(), str(job_id)),
+        )
+        conn.commit()
+
     def set_job_meta(self, job_id: str, meta: dict) -> None:
         conn = self.connection()
         conn.execute(

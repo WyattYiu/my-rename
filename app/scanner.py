@@ -825,12 +825,19 @@ def scan_cd2(
                 f"{entry.name} :: {_scan_log_line(parsed, media, item.match, item.error)}",
             )
     finally:
-        if cancel_event is not None and cancel_event.is_set():
+        cancelled = cancel_event is not None and cancel_event.is_set()
+        if cancelled:
             executor.shutdown(wait=False, cancel_futures=True)
         else:
             executor.shutdown(wait=True)
         discovery_thread.join(timeout=5)
-        finish_group()
+        if cancelled:
+            # 中断时不把残留的半截组交给整理回调：它会被当作完整组
+            # 过闸门，导致部分集被提前移动、剩余集永远无人处理。
+            pending_group = []
+            pending_key = None
+        else:
+            finish_group()
 
     if discovery["error"] is not None and not items:
         raise discovery["error"]

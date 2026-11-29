@@ -594,3 +594,25 @@ def test_group_requests_keeps_unmatched_files(tmp_path: Path):
     plan = build_plan(requests, settings, db, FakeProbe(), None)
     files = plan["summary"]["files"]
     assert files < len(requests), "有未匹配文件时整组必须判定为 incomplete"
+
+
+def test_undo_local_mode_with_settings_restores_file(tmp_path: Path):
+    """回归：本地模式撤销曾因「源文件不存在」被误判为 remote 而失败。"""
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    source = root / "Inception.2010.1080p.mkv"
+    source.write_bytes(b"test")
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    plan = build_plan(
+        [{"path": str(source), "title": "Inception", "year": 2010, "media_type": "movie"}],
+        settings, db, FakeProbe(), None,
+    )
+    result = apply_plan(plan, db, dry_run=False, confirm=True)
+    file_op = next(op for op in plan["ops"] if op["kind"] == "file")
+    target = Path(file_op["target"])
+    assert target.exists() and not source.exists()
+
+    undone = undo_batch(result["batch_id"], db, settings)
+    assert undone["summary"]["restored"] == 1, undone["summary"]
+    assert source.exists() and not target.exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -320,3 +321,59 @@ def collect_group_requests(
         }
         requests.append(apply_group_override(request, override))
     return requests
+
+
+def _apply_undone_to_result(result: dict, source_set: set[str]) -> bool:
+    """Flip one scan-job result after an undo: restored files must no longer
+    appear organized. Returns True when anything changed."""
+    touched = False
+    touched_groups: set[str] = set()
+    for item in result.get("items") or []:
+        path = str(item.get("path") or "")
+        if path and os.path.normpath(path) in source_set and item.get("organized"):
+            item["organized"] = False
+            touched = True
+            touched_groups.add(os.path.dirname(path))
+    item_states = result.get("item_states")
+    if isinstance(item_states, dict):
+        for path, state in list(item_states.items()):
+            if path and os.path.normpath(path) in source_set and state in ("done", "skipped"):
+                item_states[path] = "recognized"
+                touched = True
+    auto_states = result.get("auto_states")
+    if isinstance(auto_states, dict):
+        for key, value in auto_states.items():
+            if key in touched_groups and isinstance(value, dict) and value.get("status") in ("done", "skipped"):
+                value["status"] = "recognized"
+                touched = True
+    return touched
+
+
+def mark_sources_undone(self, sources: set[str]) -> int:
+    """P0#1: after an undo, rewrite scan-job results (live + persisted rows,
+    covering jobs restored from the DB after a restart) so restored files no
+    longer show as organized on refresh."""
+    source_set = {os.path.normpath(str(s)) for s in sources if s}
+    if not source_set:
+        return 0
+    candidates: dict[str, dict] = {}
+    with self.lock:
+        for job in self.jobs.values():
+            if job.kind == "scan" and job.status == "done" and isinstance(job.result, dict):
+                candidates[job.id] = job.result
+    for job_id, result in self.db.scan_job_results():
+        candidates.setdefault(job_id, result)
+    changed = 0
+    for job_id, result in candidates.items():
+        if not _apply_undone_to_result(result, source_set):
+            continue
+        changed += 1
+        self.db.save_job_result(job_id, result)
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is not None:
+                job.result = result
+    return changed
+
+
+JobManager.mark_sources_undone = mark_sources_undone

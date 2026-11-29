@@ -1327,10 +1327,15 @@ def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) ->
             if op.get("status") != "renamed":
                 continue
             target, source = op["target"], op["source"]
+            # 判定依据：目标文件在本地是否可见。本地盘或 FUSE 挂载可见时
+            # 直接 rename 还原（FUSE 上的 rename 等价于一次 CD2 操作）；
+            # 不可见（如容器内未挂载 /115open 的原生 CD2 模式）才走 gRPC。
+            # 旧逻辑用「源文件不存在」推断 remote——本地整理后源文件必然
+            # 不存在，会把本地撤销误送进 CD2 分支而永远 missing。
             remote = (
                 settings is not None
-                and (not os.path.lexists(target) or not os.path.lexists(source))
                 and target.startswith("/")
+                and not os.path.lexists(target)
             )
             if remote:
                 url = settings.data.get("cd2_url") or ""

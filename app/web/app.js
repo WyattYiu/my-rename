@@ -1535,7 +1535,9 @@
     { value: "documentary", label: "纪录片" },
   ];
   const CATEGORY_LABELS = Object.fromEntries(CATEGORY_TABS.map((item) => [item.value, item.label]));
-  const DONE_STATUSES = new Set(["done", "skipped"]);
+  // skipped（自动跳过）不算已整理：文件没有被移动，必须保留整理/匹配
+  // 入口，否则用户没有任何 UI 手段重试，只能重新扫描。
+  const DONE_STATUSES = new Set(["done"]);
   const ACTIVE_STATUSES = new Set(["queued", "organizing"]);
 
   function categoryLabel(value) {
@@ -1575,7 +1577,7 @@
     return mediaType === "tv" ? "tv" : "movie";
   }
 
-  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error"]);
+  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error", "skipped"]);
 
   function groupStatusBucket(group, running) {
     if (groupOrganized(group)) return "done";
