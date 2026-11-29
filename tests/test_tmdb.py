@@ -313,3 +313,84 @@ def test_korean_title_falls_back_to_chinese_alias():
     match = client.enrich(TMDBMatch(tmdb_id=223326, media_type="tv", title="북극성"))
     assert match.title == "暴风圈"
     assert not __import__("app.tmdb", fromlist=["is_chinese_title"]).is_chinese_title("북극성")
+
+
+def test_auto_match_rescored_by_alias(monkeypatch):
+    """别名重打分：文件名中文 vs 韩文原题相似度过不了阈值，
+    查一次别名后精确命中（含年份）→ 自动匹配成功（暴风圈案例）。"""
+    from app.models import ParsedRelease
+    from app.tmdb import TMDBClient
+
+    client = TMDBClient("token")
+    alias_calls = []
+
+    def fake_search(query, media_type, year=None, language=None):
+        return [{
+            "id": 223326, "name": "북극성", "original_name": "북극성",
+            "first_air_date": "2025-06-25", "popularity": 500,
+            "vote_average": 7.5, "poster_path": "/p.jpg", "overview": "",
+        }]
+
+    def fake_alias(tmdb_id, media_type):
+        alias_calls.append(tmdb_id)
+        return {"results": [{"iso_3166_1": "CN", "title": "暴风圈"}]}
+
+    monkeypatch.setattr(client, "search", fake_search)
+    monkeypatch.setattr(client, "alternative_titles", fake_alias)
+
+    parsed = ParsedRelease(title="暴风圈", year=2025, media_type="tv", season=1, episode=1)
+    match, candidates = client.match(parsed, threshold=0.55)
+    assert match is not None and match.auto, match
+    assert match.tmdb_id == 223326
+    assert alias_calls == [223326]  # 只查一次（缓存语义）
+
+
+def test_alias_rescore_skipped_when_score_sufficient(monkeypatch):
+    """评分已过阈值的高分命中不触发别名请求（控制 TMDB 成本）。"""
+    from app.models import ParsedRelease
+    from app.tmdb import TMDBClient
+
+    client = TMDBClient("token")
+    alias_calls = []
+
+    def fake_search(query, media_type, year=None, language=None):
+        return [{
+            "id": 1, "name": "暴风圈", "original_name": "暴风圈",
+            "first_air_date": "2025-06-25", "popularity": 500,
+            "vote_average": 7.5, "poster_path": "/p.jpg", "overview": "",
+        }]
+
+    def fake_alias(tmdb_id, media_type):
+        alias_calls.append(tmdb_id)
+        return {"results": []}
+
+    monkeypatch.setattr(client, "search", fake_search)
+    monkeypatch.setattr(client, "alternative_titles", fake_alias)
+
+    parsed = ParsedRelease(title="暴风圈", year=2025, media_type="tv", season=1, episode=1)
+    match, _ = client.match(parsed, threshold=0.55)
+    assert match is not None and match.tmdb_id == 1
+    assert alias_calls == []
+
+
+def test_alias_rescore_no_match_keeps_candidates():
+    """别名也救不回来时维持原行为：无自动匹配，候选保留供手动选择。"""
+    from app.models import ParsedRelease
+    from app.tmdb import TMDBClient
+
+    class Fake(TMDBClient):
+        def search(self, query, media_type, year=None, language=None):
+            return [{
+                "id": 9, "name": " totally different", "original_name": "xyz",
+                "first_air_date": "1999-01-01", "popularity": 1,
+                "vote_average": 5.0, "poster_path": "", "overview": "",
+            }]
+
+        def alternative_titles(self, tmdb_id, media_type):
+            return {"results": [{"iso_3166_1": "US", "title": "unrelated too"}]}
+
+    client = Fake("token", language="zh-CN", fallback_language="zh-SG")
+    parsed = ParsedRelease(title="暴风圈", year=2025, media_type="tv", season=1, episode=1)
+    match, candidates = client.match(parsed, threshold=0.55)
+    assert match is None
+    assert len(candidates) == 1

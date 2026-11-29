@@ -352,11 +352,14 @@ class TMDBClient:
     def score(self, parsed: ParsedRelease, match: TMDBMatch) -> float:
         return min(1.0, self._raw_score(parsed, match))
 
-    def _raw_score(self, parsed: ParsedRelease, match: TMDBMatch) -> float:
+    def _raw_score(self, parsed: ParsedRelease, match: TMDBMatch, extra_titles: list[str] | None = None) -> float:
         titles = [parsed.title, *parsed.title_variants]
+        compared = [match.title, match.original_title]
+        if extra_titles:
+            compared += [t for t in extra_titles if t]
         best = 0.0
         for title in titles:
-            for candidate in (match.title, match.original_title):
+            for candidate in compared:
                 best = max(best, title_similarity(title, candidate))
         score = best
         if parsed.year and match.year:
@@ -377,11 +380,13 @@ class TMDBClient:
         return max(0.0, score)
 
     # ------------------------------------------------------------------
-    def _is_exact_title_year(self, parsed: ParsedRelease, match: TMDBMatch) -> bool:
+    def _is_exact_title_year(self, parsed: ParsedRelease, match: TMDBMatch, extra_titles: list[str] | None = None) -> bool:
         if parsed.year and match.year != parsed.year:
             return False
         titles = [parsed.title, *parsed.title_variants]
         candidates = [match.title, match.original_title]
+        if extra_titles:
+            candidates += [t for t in extra_titles if t]
         for title in titles:
             normalized = _normalize_title(title)
             if not normalized:
@@ -398,6 +403,28 @@ class TMDBClient:
         if not candidates:
             return None, []
         exact = [item for item in candidates if self._is_exact_title_year(parsed, item)]
+        alias_map: dict[int, list[str]] = {}
+        if not exact and candidates[0].raw_score < threshold:
+            # 别名重打分：文件名中文、TMDB 原题韩文/日文/英文的剧
+            # （如 暴风圈 vs 북극성）标题相似度过不了阈值——查一次地区
+            # 别名（按 id 缓存 7 天）后重算，别名精确命中含年份时直接
+            # 按 exact 自动匹配。
+            for match in candidates[:3]:
+                if match.raw_score >= threshold:
+                    continue
+                aliases = self._alias_titles(match)
+                if aliases:
+                    alias_map[int(match.tmdb_id)] = aliases
+                    raw = self._raw_score(parsed, match, extra_titles=aliases)
+                    if raw > match.raw_score:
+                        match.raw_score = round(raw, 4)
+                        match.score = round(min(1.0, raw), 4)
+            if alias_map:
+                candidates = sorted(candidates, key=lambda m: m.raw_score, reverse=True)
+                exact = [
+                    item for item in candidates
+                    if self._is_exact_title_year(parsed, item, alias_map.get(int(item.tmdb_id)))
+                ]
         if exact:
             best = exact[0]
             best.auto = True
@@ -501,6 +528,15 @@ class TMDBClient:
         else:
             path = f"/movie/{int(tmdb_id)}/alternative_titles"
         return self._request(path, None, ttl=7 * 86400)
+
+    def _alias_titles(self, match: TMDBMatch) -> list[str]:
+        """All alias titles for one candidate (empty on TMDBError)."""
+        try:
+            data = self.alternative_titles(match.tmdb_id, match.media_type)
+        except TMDBError:
+            return []
+        entries = data.get("results") or data.get("titles") or []
+        return [str(item.get("title") or "").strip() for item in entries if item.get("title")]
 
     def _chinese_alias(self, tmdb_id: int, media_type: str) -> str:
         """First Chinese alias from CN/SG/HK/TW/MO regions, or ""."""
