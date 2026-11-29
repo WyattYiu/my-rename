@@ -125,7 +125,7 @@ docker compose up -d --build
 services:
   my-rename:
     build: .
-    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.22}
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.23}
     container_name: my-rename
     restart: unless-stopped
     network_mode: host
@@ -162,7 +162,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:0.3.22
+wyattyiu/my-rename:0.3.23
 wyattyiu/my-rename:latest
 ```
 
@@ -303,7 +303,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
 
 - 生成计划后先预览：当前名称 → 新名称、目标目录、冲突状态；
 - 预览不会对云盘做任何修改；
-- 勾选确认后才执行；每一步写入 SQLite，可整批撤销。
+- 勾选确认后才执行；每一步写入 SQLite，可整批撤销；
+- 目录整理成功后默认清理空源目录，可在设置里关闭「整理后清理空源目录」；撤销时会还原文件并清理本次创建的空目标目录。
 
 ### 重新探测
 

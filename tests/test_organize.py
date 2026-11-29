@@ -482,3 +482,83 @@ def test_macau_and_movie_variety(context, media_type, expected):
 def test_standup_movie_variety(context, media_type, expected):
     from app.renamer import _category_parts
     assert _category_parts(context, media_type) == expected
+
+
+def test_incremental_season_organize_keeps_existing_season(tmp_path: Path):
+    """Season 1 already in the target; a new scan should only move Season 2."""
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    done = tmp_path / "done"
+    show_done = done / "电视剧" / "其他剧" / "最后生还者 (2023)"
+    season1 = show_done / "Season 1"
+    season1.mkdir(parents=True)
+    old_file = season1 / "最后生还者.2023.S01E01.1080p.AAC2.0.mkv"
+    old_file.write_bytes(b"old-season")
+
+    source = (
+        root / "电视剧" / "最后生还者 (2023)" / "Season 2"
+        / "The.Last.of.Us.S02E01.1080p.mkv"
+    )
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"new-season")
+
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    plan = build_plan(
+        [{
+            "path": str(source), "title": "最后生还者", "year": 2023,
+            "media_type": "tv", "season": 2, "episode": 1,
+        }],
+        settings, db, FakeProbe(), None, target_root=str(done),
+    )
+    assert plan["summary"]["ok"] == 1
+    file_op = next(op for op in plan["ops"] if op["kind"] == "file")
+    target = Path(file_op["target"])
+    assert target.parent.name == "Season 2"
+    assert target.parent.parent.name == "最后生还者 (2023)"
+    assert str(show_done) not in file_op["create_dirs"]
+    assert all("Season 1" not in op["target"] for op in plan["ops"])
+
+    result = apply_plan(plan, db, dry_run=False, confirm=True)
+    assert result["summary"]["error"] == 0
+    assert target.exists()
+    assert old_file.exists()
+
+    undone = undo_batch(result["batch_id"], db)
+    assert undone["summary"]["restored"] == 1
+    assert source.exists()
+    assert not target.parent.exists()
+    assert old_file.exists()
+
+
+def test_cleanup_remote_dirs_removes_empty_chain(monkeypatch, tmp_path: Path):
+    from app import renamer
+
+    settings = Settings(str(tmp_path / "c.json"), {
+        "settings_version": 5,
+        "roots": [{"name": "library", "path": "/115open/Videos Old"}],
+    })
+    removed: list[str] = []
+
+    def fake_list(url, path, **kwargs):
+        if path in (
+            "/115open/Videos Old/电视剧/Show/Season 2",
+            "/115open/Videos Old/电视剧/Show",
+        ):
+            return []
+        return [{"name": "keep.mkv"}]
+
+    def fake_delete(url, path, **kwargs):
+        removed.append(path)
+        return {"success": True}
+
+    monkeypatch.setattr(renamer, "list_subfiles", fake_list)
+    monkeypatch.setattr(renamer, "delete_file", fake_delete)
+    cleaned = renamer._cleanup_remote_dirs(
+        ["/115open/Videos Old/电视剧/Show/Season 2"], settings, {},
+    )
+    assert cleaned == [
+        "/115open/Videos Old/电视剧/Show/Season 2",
+        "/115open/Videos Old/电视剧/Show",
+    ]
+    assert removed == cleaned

@@ -924,9 +924,13 @@ def _cleanup_remote_dirs(source_dirs: list[str], settings: Settings, auth: dict)
             if current in seen:
                 break
             seen.add(current)
-            if list_subfiles(url, current, **auth):
+            try:
+                if list_subfiles(url, current, **auth):
+                    break
+                delete_file(url, current, **auth)
+            except Exception:
+                log.debug("CD2 empty-dir cleanup stopped at %s", current, exc_info=True)
                 break
-            delete_file(url, current, **auth)
             removed.append(current)
             current = posixpath.dirname(current)
     return removed
@@ -1135,11 +1139,14 @@ def _apply_plan_cd2(
     cleaned_dirs: list[str] = []
     if not dry_run and settings.data.get("delete_empty_dirs", True):
         source_dirs = [
-            os.path.dirname(r.get("source", ""))
+            posixpath.dirname(r.get("source", ""))
             for r in actual
             if r.get("mode") == "organize" and r.get("source")
         ]
-        cleaned_dirs = _cleanup_local_dirs(source_dirs, settings)
+        try:
+            cleaned_dirs = _cleanup_remote_dirs(source_dirs, settings, auth)
+        except Exception:
+            log.exception("CD2 empty-dir cleanup failed")
     summary = {
         "total": len(results), "renamed": len(actual),
         "would_rename": sum(1 for r in results if r.get("result") == "would_rename"),
@@ -1211,6 +1218,12 @@ def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) ->
                         moved_path = (moved.get("paths") or [posixpath.join(posixpath.dirname(source), posixpath.basename(target))])[0]
                         if posixpath.basename(moved_path) != posixpath.basename(source):
                             rename_file(url, moved_path, posixpath.basename(source), **auth)
+                    for directory in reversed(op.get("created_dirs") or []):
+                        try:
+                            if not list_subfiles(url, directory, **auth):
+                                delete_file(url, directory, **auth)
+                        except Exception:
+                            pass
                     results.append({**op, "result": "restored"})
                 except Exception as exc:
                     results.append({**op, "result": "error", "error": str(exc)})

@@ -2462,6 +2462,7 @@
         ${summary.conflict ? `<span class="chip warn">冲突<strong>${summary.conflict}</strong></span>` : ""}
         ${summary.error ? `<span class="chip warn">失败<strong>${summary.error}</strong></span>` : ""}
         ${summary.same ? `<span class="chip">无需改<strong>${summary.same}</strong></span>` : ""}
+        ${(result.cleaned_dirs || []).length ? `<span class="chip">清理空目录<strong>${result.cleaned_dirs.length}</strong></span>` : ""}
       </div>
       <div class="result-list">${(result.results || []).map((row) => `
         <div class="result-item"><div class="st ${esc(row.result)}">${esc(resultLabel(row.result))}</div>
@@ -3130,6 +3131,7 @@
     $("#set-folders").checked = !!settings.rename_folders;
     $("#set-tmdb-tag").checked = !!settings.include_tmdb_tag;
     $("#set-org-categories").checked = settings.organize_categories !== false;
+    $("#set-delete-empty").checked = settings.delete_empty_dirs !== false;
     $("#set-dry").checked = !!settings.dry_run_default;
     $("#set-probe").checked = !!settings.probe_on_scan;
     $("#tmdb-state").textContent = settings.tmdb_token_set ? "Token 已保存" : "未配置 Token";
@@ -3167,6 +3169,7 @@
         rename_folders: $("#set-folders").checked,
         include_tmdb_tag: $("#set-tmdb-tag").checked,
         organize_categories: $("#set-org-categories").checked,
+        delete_empty_dirs: $("#set-delete-empty").checked,
         dry_run_default: $("#set-dry").checked,
         probe_on_scan: $("#set-probe").checked,
         roots,
