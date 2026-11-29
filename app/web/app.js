@@ -1384,6 +1384,11 @@
   }
 
   function requiredMissing(item) {
+    // Organized items are read-only finals: their chosen values (e.g. a
+    // manually picked 片源) are already baked into the new name, and the
+    // override draft was cleared on success — they must not count as
+    // missing again.
+    if (item.organized || item.autoStatus === "done" || state.appliedPaths.has(item.path)) return [];
     const release = item.release || {};
     const manual = (state.overrides.get(item.path) || {}).manual || {};
     const media = item.media || {};
