@@ -68,8 +68,13 @@ def collect_files(
     root: str, settings: Settings,
     on_discovered: Callable[[int], None] | None = None,
     pause_event=None, cancel_event=None,
+    live_settings: Settings | None = None,
 ) -> tuple[list[FileEntry], bool]:
-    """Walk *root* without following symlinks. Returns (files, truncated)."""
+    """Walk *root* without following symlinks. Returns (files, truncated).
+
+    ``live_settings`` 让 min_size 等过滤条件即时生效（逐文件读取）。
+    """
+    live = live_settings or settings
     extensions = {str(ext).lower() for ext in settings.data["extensions"]}
     files: list[FileEntry] = []
     truncated = False
@@ -99,7 +104,7 @@ def collect_files(
                 if ext.lower() not in extensions:
                     continue
                 stat = entry.stat(follow_symlinks=False)
-                if _skip_file(entry.name, stat.st_size, settings):
+                if _skip_file(entry.name, stat.st_size, live):
                     continue
                 files.append(
                     FileEntry(
@@ -319,7 +324,7 @@ def scan_root(
 ) -> dict:
     started = time.time()
     progress = progress or (lambda done, total, message: None)
-    files, truncated = collect_files(root_path, settings, on_discovered, pause_event, cancel_event)
+    files, truncated = collect_files(root_path, settings, on_discovered, pause_event, cancel_event, live_settings)
     total = len(files)
     progress(0, total, f"发现 {total} 个视频文件")
 
@@ -448,7 +453,7 @@ def scan_root(
 
         if tmdb.enabled and parsed.title:
             try:
-                match, candidates = tmdb.match(parsed, threshold=float(settings.data["tmdb_threshold"]))
+                match, candidates = tmdb.match(parsed, threshold=float((live_settings or settings).data["tmdb_threshold"]))
                 if match is not None:
                     match = tmdb.enrich(match, season=parsed.season, episode=parsed.episode)
                     stats["matched"] += 1
@@ -600,7 +605,7 @@ def scan_cd2(
                     _, ext = os.path.splitext(entry["name"])
                     if ext.lower() not in extensions:
                         continue
-                    if _skip_file(entry["name"], int(entry.get("size") or 0), settings):
+                    if _skip_file(entry["name"], int(entry.get("size") or 0), live_settings or settings):
                         continue
                     gkey = _group_dir(entry["path"])
                     group_totals[gkey] = group_totals.get(gkey, 0) + 1
@@ -688,7 +693,10 @@ def scan_cd2(
             return None, f"{type(exc).__name__}: {exc}"
 
     group_done: dict[str, int] = {}
-    workers = _probe_workers(settings)
+    # 每库并发探测数即时生效：提交闸门逐次读取 live 设置；线程池按
+    # 配置上限（8）创建，实际并发始终由 live 值约束。
+    def current_workers() -> int:
+        return _probe_workers(live_settings or settings)
     pending: deque = deque()
     submitted = 0
     processed = 0
@@ -721,6 +729,7 @@ def scan_cd2(
             return "stop"
         _wait_if_paused(pause_event, cancel_event)
         current_interval = _live_interval(live_settings, settings)
+        workers = current_workers()
         # Cache hits (and fast mode) never read from the stream, so pacing is
         # pure idle time for them; keep the full interval for real reads to
         # stay gentle on cloud-provider rate limits.
@@ -737,13 +746,13 @@ def scan_cd2(
         submitted += 1
         return "submitted"
 
-    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-cd2")
+    executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="probe-cd2")
     try:
-        for _ in range(workers):
+        for _ in range(current_workers()):
             if submit_one(wait=False) != "submitted":
                 break
         while pending or not stop:
-            while not stop and len(pending) < workers:
+            while not stop and len(pending) < current_workers():
                 if submit_one(wait=not pending) != "submitted":
                     break
             if not pending:
@@ -791,7 +800,7 @@ def scan_cd2(
                 if on_stage is not None:
                     on_stage(entry.path, "recognizing")
                 try:
-                    match, candidates = tmdb.match(parsed, threshold=float(settings.data["tmdb_threshold"]))
+                    match, candidates = tmdb.match(parsed, threshold=float((live_settings or settings).data["tmdb_threshold"]))
                     if match is not None:
                         match = tmdb.enrich(match, season=parsed.season, episode=parsed.episode)
                         stats["matched"] += 1
