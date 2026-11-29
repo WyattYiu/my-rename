@@ -30,6 +30,7 @@
     scanSession: 0,
     planGroups: [],
     planApplied: false,
+    conflictPolicies: {},
     reprobePaths: new Set(),
     failureReportItems: [],
     appliedPaths: new Set(),
@@ -211,6 +212,10 @@
     missing: "源缺失", skipped: "跳过", error: "失败", restored: "已还原", ok: "可执行",
     undone: "已撤销",
   }[result] || result);
+  const conflictPolicyLabel = (policy) => ({
+    skip: "跳过", overwrite: "覆盖目标", rename: "两者都保留",
+  }[policy] || policy);
+  const conflictPolicies = ["skip", "overwrite", "rename"];
 
   // ------------------------------------------------------------------ API
   async function api(path, options = {}) {
@@ -2607,6 +2612,69 @@
     await previewPlans(groups);
   }
 
+  function renderPlanRows(plan) {
+    const summary = (plan && plan.summary) || {};
+    const anyConflictResolved = Object.values(state.conflictPolicies)
+      .some((value) => value === "overwrite" || value === "rename");
+    const rows = (plan.ops || []).map((op) => {
+      let statusClass = op.status === "ok" ? "done" : op.status === "conflict" ? "error" : "undone";
+      let statusText = op.status;
+      let reason = op.reason || "";
+      const policy = state.conflictPolicies[op.source];
+      if (op.status === "conflict" && op.kind === "file" && (policy === "overwrite" || policy === "rename")) {
+        statusClass = "warn";
+        statusText = policy === "overwrite" ? "覆盖目标" : "两者都保留";
+        reason = policy === "overwrite"
+          ? "执行时将覆盖已有目标文件（旧文件未备份，无法撤销恢复）"
+          : "执行时两者都保留，目标自动加序号";
+      }
+      return `<tr data-op-source="${esc(op.source)}">
+        <td>${esc(kindLabel(op.kind))}${op.mode ? `<div class="muted" style="font-size:10px">${op.mode === "organize" ? "目录整理" : "原地"}</div>` : ""}</td>
+        <td class="src" title="${esc(op.source)}">${esc(basename(op.source))}</td>
+        <td class="dst" title="${esc(op.target)}">${esc(basename(op.target))}<div class="muted" style="font-size:10px">${esc(dirname(op.target))}</div></td>
+        <td><span class="status-pill ${statusClass}">${esc(resultLabel(statusText))}</span>${reason ? `<div class="errtxt" style="font-size:10px">${esc(reason)}</div>` : ""}</td>
+      </tr>`;
+    }).join("");
+    $("#plan-body").innerHTML = rows || `<tr><td colspan="4"><div class="empty">没有可执行的操作。</div></td></tr>`;
+    $("#btn-apply").disabled = !((summary.ok || 0) > 0 || anyConflictResolved);
+  }
+
+  function renderPlanConflicts(conflicts) {
+    const wrap = $("#plan-conflicts");
+    if (!wrap) return;
+    if (!conflicts.length) {
+      wrap.classList.add("hidden");
+      wrap.innerHTML = "";
+      return;
+    }
+    const policyOptions = (op, index) => conflictPolicies.map((policy) => `
+      <label class="plan-conflict-policy">
+        <input type="radio" name="conflict-${index}" value="${policy}" data-source="${esc(op.source)}" ${policy === "skip" ? "checked" : ""}>
+        <span>${esc(conflictPolicyLabel(policy))}</span>
+      </label>`).join("");
+    wrap.classList.remove("hidden");
+    wrap.innerHTML = `
+      <div class="plan-conflicts-head">
+        <div class="plan-conflicts-title">冲突文件（${conflicts.length} 个）</div>
+        <div class="plan-conflicts-setall">
+          <span>全部设为</span>
+          ${conflictPolicies.map((policy) => `<button type="button" class="btn ghost" data-set-all="${policy}">${esc(conflictPolicyLabel(policy))}</button>`).join("")}
+        </div>
+      </div>
+      <div class="plan-conflicts-hint hint">以下文件的目标位置已存在同名文件，请逐条选择处理方式。</div>
+      <div class="warnbox plan-conflicts-warn">选择「覆盖目标」会直接替换已有文件，且无法通过历史撤销恢复。</div>
+      <div class="plan-conflicts-list">
+        ${conflicts.map((op, index) => `
+          <div class="plan-conflict-row" data-op-source="${esc(op.source)}">
+            <div class="plan-conflict-file" title="${esc(op.source)}">
+              <div class="plan-conflict-name">${esc(basename(op.source))}</div>
+              <div class="plan-conflict-target">${esc(dirname(op.target))}</div>
+            </div>
+            <div class="plan-conflict-policies">${policyOptions(op, index)}</div>
+          </div>`).join("")}
+      </div>`;
+  }
+
   function renderPlan(plan) {
     const summary = plan.summary || {};
     const planMode = plan.settings && plan.settings.rename_mode;
@@ -2628,22 +2696,15 @@
     $("#plan-warnings").innerHTML = (plan.warnings || []).length
       ? `<div class="warnbox">${plan.warnings.slice(0, 8).map(esc).join("<br>")}${plan.warnings.length > 8 ? "<br>…" : ""}</div>`
       : "";
-    const rows = (plan.ops || []).map((op) => {
-      const statusClass = op.status === "ok" ? "done" : op.status === "conflict" ? "error" : "undone";
-      return `<tr>
-        <td>${esc(kindLabel(op.kind))}${op.mode ? `<div class="muted" style="font-size:10px">${op.mode === "organize" ? "目录整理" : "原地"}</div>` : ""}</td>
-        <td class="src" title="${esc(op.source)}">${esc(basename(op.source))}</td>
-        <td class="dst" title="${esc(op.target)}">${esc(basename(op.target))}<div class="muted" style="font-size:10px">${esc(dirname(op.target))}</div></td>
-        <td><span class="status-pill ${statusClass}">${esc(resultLabel(op.status))}</span>${op.reason ? `<div class="errtxt" style="font-size:10px">${esc(op.reason)}</div>` : ""}</td>
-      </tr>`;
-    }).join("");
-    $("#plan-body").innerHTML = rows || `<tr><td colspan="4"><div class="empty">没有可执行的操作。</div></td></tr>`;
+    state.conflictPolicies = {};
+    const conflicts = (plan.ops || []).filter((op) => op.status === "conflict" && op.kind === "file");
+    renderPlanConflicts(conflicts);
+    renderPlanRows(plan);
     state.planPreviewed = true;
     state.planApplied = false;
     $("#plan-confirm").checked = false;
     $("#plan-confirm").disabled = false;
     $("#btn-dry-run").disabled = false;
-    $("#btn-apply").disabled = !((summary.ok || 0) > 0);
     $("#apply-results").innerHTML = `<div class="hint">核对当前名称 → 新名称；勾选确认后可直接执行。需要再次核对可点「预览（不改盘）」。</div>`;
   }
 
@@ -2676,7 +2737,15 @@
         try {
           const result = await api("/api/apply", {
             method: "POST",
-            body: { plan_id: plan.id, sources, dry_run: dryRun, confirm: !dryRun },
+            body: {
+              plan_id: plan.id,
+              sources,
+              dry_run: dryRun,
+              confirm: !dryRun,
+              conflict_policies: Object.keys(state.conflictPolicies).length
+                ? state.conflictPolicies
+                : undefined,
+            },
           });
           const summary = result.summary || {};
           for (const key of Object.keys(totals.summary)) {
@@ -3604,6 +3673,23 @@
         renderItems();
         toast("已清除匹配，计划将使用文件名识别结果");
       }
+    });
+
+    $("#plan-conflicts").addEventListener("change", (event) => {
+      const input = event.target.closest("input[type='radio'][data-source]");
+      if (!input || !state.plan) return;
+      state.conflictPolicies[input.dataset.source] = input.value;
+      renderPlanRows(state.plan);
+    });
+    $("#plan-conflicts").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-set-all]");
+      if (!button || !state.plan) return;
+      const policy = button.dataset.setAll;
+      event.target.closest(".plan-conflicts").querySelectorAll("input[type='radio'][data-source]").forEach((input) => {
+        input.checked = input.value === policy;
+        state.conflictPolicies[input.dataset.source] = policy;
+      });
+      renderPlanRows(state.plan);
     });
 
     $("#btn-dry-run").addEventListener("click", () => runApply(true));

@@ -921,6 +921,31 @@ def _selected_ops(plan: dict, sources: list[str] | None) -> list[dict]:
     return [op for op in plan["ops"] if op.get("owner") in selected]
 
 
+def _alt_target(target: str) -> str:
+    """Next non-existing sibling name: "name (1).ext", "name (2).ext", ..."""
+    base, ext = os.path.splitext(target)
+    index = 1
+    while True:
+        candidate = f"{base} ({index}){ext}"
+        if not os.path.lexists(candidate):
+            return candidate
+        index += 1
+
+
+def _resolve_local_conflict(source: str, target: str, policy: str) -> tuple[str, str]:
+    """Apply a user-chosen conflict policy; return (final_target, note)."""
+    if policy == "overwrite":
+        if os.path.isdir(target):
+            raise OSError(f"目标路径是目录，无法覆盖：{target}")
+        os.replace(source, target)
+        return target, "已覆盖已有目标文件（旧文件未备份，无法撤销恢复）"
+    if policy == "rename":
+        final = _alt_target(target)
+        _rename(source, final)
+        return final, "两者都保留，已自动加序号"
+    raise PlanError(f"未知冲突处理方式：{policy}")
+
+
 def _cleanup_local_dirs(source_dirs: list[str], settings: Settings) -> list[str]:
     removed: list[str] = []
     seen: set[str] = set()
@@ -980,6 +1005,7 @@ def apply_plan(
     confirm: bool = False,
     settings: Settings | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    conflict_policies: dict[str, str] | None = None,
 ) -> dict:
     if not dry_run and not confirm:
         raise PlanError("实际执行需要 confirm=true")
@@ -990,11 +1016,16 @@ def apply_plan(
         return _apply_plan_cd2(
             plan, db, ops, settings,
             dry_run=dry_run, confirm=confirm, progress=progress,
+            conflict_policies=conflict_policies,
         )
     # File and sidecar operations first, folder operations last.
     order = {"file": 0, "sidecar": 1, "folder": 2}
     ops = sorted(ops, key=lambda op: (order.get(op.get("kind"), 9), op.get("source", "")))
     total_ops = len(ops)
+    policies = conflict_policies or {}
+
+    def _policy_for(op: dict) -> str:
+        return str(policies.get(op.get("source", "")) or "").lower()
 
     results: list[dict] = []
     batch_id = uuid.uuid4().hex
@@ -1003,7 +1034,11 @@ def apply_plan(
             if progress is not None:
                 progress(index + 1, total_ops, op.get("source", ""))
             entry = dict(op)
-            if op.get("status") != "ok":
+            policy = _policy_for(op)
+            conflict_action = policy in ("overwrite", "rename") and op.get("kind") == "file"
+            if op.get("status") != "ok" and not (
+                op.get("status") == "conflict" and conflict_action
+            ):
                 entry["result"] = "skipped"
                 entry["error"] = op.get("reason") or op.get("status")
                 results.append(entry)
@@ -1032,7 +1067,33 @@ def apply_plan(
                 source, target, op.get("kind", "file"),
                 allow_missing_parent=organize and dry_run,
             )
+            if status == "conflict" and conflict_action and not dry_run:
+                try:
+                    final, note = _resolve_local_conflict(source, target, policy)
+                    entry["result"] = "renamed"
+                    entry["target"] = final
+                    entry["error"] = note
+                    entry["created_dirs"] = created_dirs
+                except OSError as exc:
+                    entry["result"] = "error"
+                    entry["error"] = str(exc)
+                    for directory in reversed(created_dirs):
+                        try:
+                            os.rmdir(directory)
+                        except OSError:
+                            pass
+                    log.exception("conflict %s policy failed: %s -> %s", policy, source, target)
+                results.append(entry)
+                continue
             if status != "ok" and status != "same":
+                if status == "conflict" and conflict_action and dry_run:
+                    # Show what the chosen policy would do without touching disk.
+                    entry["result"] = "would_rename"
+                    if policy == "rename":
+                        entry["target"] = _alt_target(target)
+                    entry["error"] = "覆盖目标" if policy == "overwrite" else "两者都保留（自动加序号）"
+                    results.append(entry)
+                    continue
                 entry["result"] = "error" if status not in ("conflict", "missing") else status
                 entry["error"] = reason
                 for directory in reversed(created_dirs):
@@ -1122,6 +1183,7 @@ def _apply_plan_cd2(
     plan: dict, db: Database, ops: list[dict], settings: Settings,
     *, dry_run: bool, confirm: bool,
     progress: Callable[[int, int, str], None] | None = None,
+    conflict_policies: dict[str, str] | None = None,
 ) -> dict:
     url = settings.data.get("cd2_url") or ""
     auth = {
@@ -1129,6 +1191,7 @@ def _apply_plan_cd2(
         "password": settings.data.get("cd2_password", ""),
         "token": settings.data.get("cd2_token", ""),
     }
+    policies = conflict_policies or {}
     results: list[dict] = []
     batch_id = uuid.uuid4().hex
     total_ops = len(ops)
@@ -1140,7 +1203,12 @@ def _apply_plan_cd2(
             if progress is not None:
                 progress(index + 1, total_ops, op.get("source", ""))
             entry = dict(op)
-            if op.get("status") != "ok":
+            policy = str(policies.get(op.get("source", "")) or "").lower()
+            conflict_action = (
+                op.get("status") == "conflict" and op.get("kind") == "file"
+                and policy in ("overwrite", "rename")
+            )
+            if op.get("status") != "ok" and not conflict_action:
                 entry["result"] = "skipped"
                 entry["error"] = op.get("reason") or op.get("status")
                 results.append(entry)
@@ -1169,7 +1237,20 @@ def _apply_plan_cd2(
                     created.append(directory)
                 target_dir = posixpath.dirname(target)
                 target_name = posixpath.basename(target)
-                if posixpath.dirname(source) == target_dir:
+                # Conflict ops run with the user-chosen CD2 conflict policy:
+                # overwrite replaces the existing target (no backup), rename
+                # keeps both files (CD2 picks the alternate name).
+                if conflict_action:
+                    moved = move_file(url, [source], target_dir, **auth, conflict_policy=policy)
+                    moved_path = (moved.get("paths") or [posixpath.join(target_dir, posixpath.basename(source))])[0]
+                    if policy == "overwrite" and posixpath.basename(moved_path) != target_name:
+                        rename_file(url, moved_path, target_name, **auth)
+                        entry["target"] = target
+                        entry["error"] = "已覆盖已有目标文件（旧文件未备份，无法撤销恢复）"
+                    else:
+                        entry["target"] = moved_path
+                        entry["error"] = "两者都保留，已自动加序号" if policy == "rename" else ""
+                elif posixpath.dirname(source) == target_dir:
                     rename_file(url, source, target_name, **auth)
                 else:
                     moved = move_file(url, [source], target_dir, **auth)
@@ -1177,8 +1258,9 @@ def _apply_plan_cd2(
                     if posixpath.basename(moved_path) != target_name:
                         rename_file(url, moved_path, target_name, **auth)
                 entry["result"] = "renamed"
-                entry["error"] = ""
                 entry["created_dirs"] = created
+                if not conflict_action:
+                    entry["error"] = ""
             except Exception as exc:
                 entry["result"] = "error"
                 entry["error"] = str(exc)

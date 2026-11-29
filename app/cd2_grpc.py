@@ -250,13 +250,18 @@ def rename_file(url: str, path: str, new_name: str, *, username="", password="",
     return {"success": True, "paths": list(result.resultFilePaths)}
 
 
-def move_file(url: str, paths: list[str], dest: str, *, username="", password="", token="") -> dict:
+def move_file(url: str, paths: list[str], dest: str, *, username="", password="", token="", conflict_policy: str = "rename") -> dict:
+    policy_map = {
+        "skip": clouddrive_pb2.MoveFileRequest.ConflictPolicy.Skip,
+        "overwrite": clouddrive_pb2.MoveFileRequest.ConflictPolicy.Overwrite,
+        "rename": clouddrive_pb2.MoveFileRequest.ConflictPolicy.Rename,
+    }
     result = _call(
         url, "MoveFile",
         clouddrive_pb2.MoveFileRequest(
             theFilePaths=paths,
             destPath=dest,
-            conflictPolicy=clouddrive_pb2.MoveFileRequest.ConflictPolicy.Rename,
+            conflictPolicy=policy_map.get(conflict_policy, clouddrive_pb2.MoveFileRequest.ConflictPolicy.Rename),
         ),
         username=username, password=password, token=token, timeout=60.0,
     )

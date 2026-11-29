@@ -175,6 +175,8 @@ class ApplyGroupRequest(BaseModel):
     items: list[PlanItemRequest] = Field(default_factory=list)
     target_root: str | None = None
     progress_id: str | None = None
+    # source path -> "skip" | "overwrite" | "rename"（仅对计划中的 conflict 项生效）
+    conflict_policies: dict[str, str] | None = None
 
 
 class PlanRequest(BaseModel):
@@ -187,6 +189,8 @@ class ApplyRequest(BaseModel):
     sources: list[str] | None = None
     dry_run: bool = True
     confirm: bool = False
+    # source path -> "skip" | "overwrite" | "rename"（仅对计划中的 conflict 项生效）
+    conflict_policies: dict[str, str] | None = None
 
 
 class UndoRequest(BaseModel):
@@ -1106,7 +1110,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         if int(summary.get("files", 0)) < len(requests):
             publish(status="done", done=0, total=len(requests), current="")
             return {"ok": False, "reason": "incomplete", "warnings": plan_data.get("warnings", [])}
-        ok_ops = [op for op in plan_data.get("ops", []) if op.get("status") == "ok"]
+        ok_ops = [
+            op for op in plan_data.get("ops", [])
+            if op.get("status") == "ok"
+            or (
+                op.get("status") == "conflict"
+                and (payload.conflict_policies or {}).get(op.get("source")) in ("overwrite", "rename")
+            )
+        ]
         if not ok_ops:
             publish(status="done", done=0, total=len(requests), current="")
             return {"ok": False, "reason": "conflict" if summary.get("conflict") else "skipped", "warnings": plan_data.get("warnings", [])}
@@ -1123,6 +1134,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 plan_data, db, sources=[op["source"] for op in ok_ops],
                 dry_run=False, confirm=True, settings=settings,
                 progress=on_progress,
+                conflict_policies=payload.conflict_policies,
             )
         except Exception:
             publish(status="error", done=0, total=len(ok_ops), current="")
@@ -1349,6 +1361,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             dry_run=payload.dry_run,
             confirm=payload.confirm,
             settings=settings,
+            conflict_policies=payload.conflict_policies,
         )
 
     # ------------------------------------------------------------------
