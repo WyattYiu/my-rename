@@ -27,6 +27,7 @@ from .config import Settings, SettingsError
 from .db import Database
 from .jobs import JobManager, apply_group_override, collect_group_requests, group_override
 from .naming import parse_release_name
+from .websource import best_web_source
 from .probe import ProbeError, ProbeRunner
 from .probe import ffprobe as ff
 from .probe import mediainfo as mi
@@ -745,6 +746,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             runner = _make_probe(snapshot, db)
             tmdb = _make_tmdb(snapshot, db)
             processed_paths: set[str] = set()
+            # 改名成功后按源路径记录新文件名/解析结果，供扫描收尾时刷新
+            # result.items——否则已整理条目仍带旧 release/proposed，手动补全
+            # 的片源（如 WEB-DL）徽标在刷新/重扫后会丢失。
+            renamed_info: dict[str, dict] = {}
             auto_stats = {"groups": 0, "ok": 0, "skipped": 0, "failed": 0, "renamed": 0, "cleaned": 0}
             stats_lock = threading.RLock()
             queue_lock = threading.RLock()
@@ -759,6 +764,29 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 # All files participate (even unmatched ones): a group only
                 # organizes when every file is recognized and field-complete.
                 return collect_group_requests(group_items, override, mode)
+
+            def record_renamed(source, target):
+                # 用新文件名重解析 release（保留平台检测），并同步刷新已下发的
+                # partial 条目。path 保持不变，避免 item_states/override 键失配。
+                new_name = posixpath.basename(target)
+                old_release = None
+                for entry in partial:
+                    if entry.get("path") == source:
+                        old_release = entry.get("release")
+                        break
+                parsed = parse_release_name(new_name)
+                parsed.web_source = best_web_source(
+                    parsed.web_source, (old_release or {}).get("web_source")
+                )
+                rel_dict = parsed.to_dict()
+                renamed_info[source] = {
+                    "name": new_name, "release": rel_dict, "proposed": new_name,
+                }
+                for entry in partial:
+                    if entry.get("path") == source:
+                        entry["name"] = new_name
+                        entry["release"] = rel_dict
+                        entry["proposed"] = new_name
 
             def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
                 """partial=True: 手动队列只提交了组内部分文件——只更新这些
@@ -888,6 +916,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         auto_states[group_key] = {"status": "done", "total": total}
                         for request in requests:
                             item_states[request["path"]] = "done"
+                for entry in result.get("results") or []:
+                    if entry.get("result") == "renamed" and entry.get("source") and entry.get("target"):
+                        record_renamed(entry["source"], entry["target"])
 
             def on_item_inner(item):
                 on_item(item)
@@ -1051,6 +1082,13 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     # Keep auto-organized items in the result so the UI can show
                     # them in the 已整理 tab; mark them read-only.
                     for item in result.get("items", []):
+                        # 刷新为新文件名/解析结果：手动补全的片源已写进新名，
+                        # 据此重解析 release，徽标在刷新/重扫后依然正确展示。
+                        info = renamed_info.get(item.get("path"))
+                        if info:
+                            item["name"] = info["name"]
+                            item["release"] = info["release"]
+                            item["proposed"] = info["proposed"]
                         if item.get("path") in processed_paths:
                             item["organized"] = True
                     result["auto"] = auto_stats

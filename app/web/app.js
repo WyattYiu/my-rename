@@ -1948,7 +1948,8 @@
     const bestAudio = (media.audios || [])[media.best_audio_index] || (media.audios || [])[0] || {};
     const badges = [];
     // Keep this order aligned with the default template fields.
-    if (sourceLabel(release)) badges.push(`<span class="badge src" title="片源，仅展示">${esc(sourceLabel(release))}</span>`);
+    const srcLabel = group.map((row) => effectiveSource(row)).find(Boolean) || "";
+    if (srcLabel) badges.push(`<span class="badge src" title="片源，仅展示">${esc(srcLabel)}</span>`);
     if (video.resolution) badges.push(`<span class="badge res">${esc(video.resolution)}</span>`);
     if (video.codec_short || video.codec) badges.push(`<span class="badge codec">${esc(video.codec_short || video.codec)}</span>`);
     if (hdr.display) badges.push(`<span class="badge ${hdr.dolby_vision ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
@@ -3039,6 +3040,22 @@
     return release.source || "";
   }
 
+  // 片源徽标/展示的有效值：手动选择 > 文件名解析 > 新文件名（已整理条目
+  // 的 override 会被清除，但手动片源已写进新文件名）。
+  const SOURCE_TOKENS = ["BluRay Remux", "WEB-DL", "WEBRip", "BluRay", "HDTV", "HDRip", "DVDRip", "Remux"];
+  function effectiveSource(item) {
+    if (!item) return "";
+    const manual = (state.overrides.get(item.path) || {}).manual || {};
+    if (manual.source) return manual.source;
+    const rel = sourceLabel(item.release || {});
+    if (rel) return rel;
+    const name = String(item.proposed || "");
+    for (const token of SOURCE_TOKENS) {
+      if (name.includes(token)) return token;
+    }
+    return "";
+  }
+
   function mediaHtml(media, release, path, match = null, itemError = "") {
     const mediaMissing = !media;
     const missingFields = requiredMissing({ path, media: media || {}, release: release || {}, match: match || {} });
@@ -3050,10 +3067,12 @@
     const hasVividTrack = (media.audios || []).some((audio) => audio.audio_vivid);
     const rawMedia = { ...media, release: release || null, source: sourceLabel(release), remux: !!(release && release.remux) };
     delete rawMedia.subtitles;
+    const rowForPath = state.items.find((row) => row.path === path);
+    const mediaSrc = rowForPath ? effectiveSource(rowForPath) : sourceLabel(release);
     const badges = [];
     if (video.resolution) badges.push(`<span class="badge res">${esc(video.resolution)}</span>`);
     if (video.codec_short || video.codec) badges.push(`<span class="badge codec">${esc(video.codec_short || video.codec)}</span>`);
-    if (sourceLabel(release)) badges.push(`<span class="badge src" title="片源，仅展示">${esc(sourceLabel(release))}</span>`);
+    if (mediaSrc) badges.push(`<span class="badge src" title="片源，仅展示">${esc(mediaSrc)}</span>`);
     if (hdr.display) badges.push(`<span class="badge ${dv.profile ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
     if (best && best.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(best.label))}</span>`);
     if (media.audio_vivid && !hasVividTrack) badges.push(`<span class="badge audio">Audio Vivid</span>`);
@@ -3100,7 +3119,7 @@
       ["年份", match && match.year ? String(match.year) : "—", "TMDB"],
       ["季集", seasonEpisode, "文件名解析"],
       ["平台 / webSource", platform, platforms.length > 1 ? platforms.join(" / ") : "TMDB networks"],
-      ["片源", sourceLabel(release) || "—", "文件名解析"],
+      ["片源", mediaSrc || "—", ((rowForPath && ((state.overrides.get(path) || {}).manual || {}).source) ? "手动选择" : "文件名解析")],
       ["分辨率", video.resolution || "—", `${video.width || "?"} × ${video.height || "?"}`],
       ["视频编码", video.codec_short || video.codec || "—", `${video.codec || ""} · ${video.profile || ""}`.trim()],
       ["HDR", hdr.display || "SDR", hdrDetails.join(" · ") || hdr.label || "SDR"],
