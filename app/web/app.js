@@ -1595,20 +1595,32 @@
     const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
     const autoState = state.autoStates[dirname(representative.path)] || null;
+
+    // Group seasons once: the header badge and the expanded body must agree.
+    const seasons = new Map();
+    if (type === "电视剧") {
+      for (const item of group) {
+        const season = effectiveSeason(item);
+        if (!seasons.has(season)) seasons.set(season, []);
+        seasons.get(season).push(item);
+      }
+      for (const items of seasons.values()) {
+        items.sort((a, b) => effectiveEpisode(a) - effectiveEpisode(b) || a.name.localeCompare(b.name, "zh"));
+      }
+    }
+    const orderedSeasons = Array.from(seasons.entries()).sort((a, b) => a[0] - b[0]);
+    const namedSeasonCount = orderedSeasons.filter(([season]) => season >= 0).length;
+    const hasUnknownSeason = orderedSeasons.some(([season]) => season < 0);
+    const seasonText = type === "电视剧"
+      ? (namedSeasonCount
+        ? `${namedSeasonCount} 季${hasUnknownSeason ? " + 未分季" : ""}`
+        : "未分季")
+      : "";
+    const countText = `${group.length} 个文件`;
     let fileRows = "";
     if (!collapsed) {
       if (type === "电视剧") {
-        const seasons = new Map();
-        for (const item of group) {
-          const key = effectiveSeason(item);
-          if (!seasons.has(key)) seasons.set(key, []);
-          seasons.get(key).push(item);
-        }
-        for (const items of seasons.values()) {
-          items.sort((a, b) => effectiveEpisode(a) - effectiveEpisode(b) || a.name.localeCompare(b.name, "zh"));
-        }
-        const ordered = Array.from(seasons.entries()).sort((a, b) => a[0] - b[0]);
-        for (const [season, seasonItems] of ordered) {
+        for (const [season, seasonItems] of orderedSeasons) {
           const seasonId = `${id}:s${season}`;
           const rootExpand = state.expandAllByRoot.get(rootPath) || "";
           const seasonCollapsed = rootExpand === "closed" ? true
@@ -1639,7 +1651,7 @@
           <input type="checkbox" data-group-select aria-label="选择本组">
           ${poster}
           <div class="media-group-main">
-            <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${group.length} 个文件</span></div>
+            <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${seasonText ? `${esc(seasonText)} · ` : ""}${countText}</span></div>
             <div class="group-meta">${matchLine}</div>
             <div class="group-path copyable" data-copy="${esc(groupPath)}" data-copy-label="路径" title="点击复制路径">${esc(groupPath)}</div>
             <div class="badge-row">${badges.join("")}${autoState ? `<span class="badge status ${esc(autoState.status)}">${statusText(autoState.status)}</span>` : (!representative.error ? "" : `<span class="badge err">探测异常</span>`)}</div>
