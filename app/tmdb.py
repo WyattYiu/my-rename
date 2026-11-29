@@ -66,7 +66,16 @@ def title_similarity(a: str, b: str) -> float:
 
 
 def is_chinese_title(value: str) -> bool:
-    return any("\u3400" <= char <= "\u4dbf" or "\u4e00" <= char <= "\u9fff" for char in str(value or ""))
+    """True for a Chinese-language title.
+
+    Japanese titles often contain kanji (e.g. ドクターX ～外科医・大門未知子～),
+    so presence of Han characters alone is not enough: any kana means the
+    title is Japanese and must not be treated as the localized Chinese title.
+    """
+    text = str(value or "")
+    if any("\u3040" <= char <= "\u30ff" for char in text):
+        return False
+    return any("\u3400" <= char <= "\u4dbf" or "\u4e00" <= char <= "\u9fff" for char in text)
 
 
 class TMDBClient:
@@ -484,21 +493,50 @@ class TMDBClient:
             show_type=str(data.get("type") or "") if media_type == "tv" else "",
         )
 
+    def alternative_titles(self, tmdb_id: int, media_type: str) -> dict:
+        """Country aliases (not translations) — the only source for Chinese
+        titles on shows that never got an official zh-CN translation."""
+        if media_type == "tv":
+            path = f"/tv/{int(tmdb_id)}/alternative_titles"
+        else:
+            path = f"/movie/{int(tmdb_id)}/alternative_titles"
+        return self._request(path, None, ttl=7 * 86400)
+
+    def _chinese_alias(self, tmdb_id: int, media_type: str) -> str:
+        """First Chinese alias from CN/SG/HK/TW/MO regions, or ""."""
+        try:
+            data = self.alternative_titles(tmdb_id, media_type)
+        except TMDBError:
+            return ""
+        entries = data.get("results") or data.get("titles") or []
+        for region in ("CN", "SG", "HK", "TW", "MO"):
+            for item in entries:
+                if (item.get("iso_3166_1") or item.get("country")) != region:
+                    continue
+                title = str(item.get("title") or "").strip()
+                if title and is_chinese_title(title):
+                    return title
+        return ""
+
     def _fallback_title(self, tmdb_id: int, media_type: str, primary_title: str) -> str:
         if is_chinese_title(primary_title):
             return ""
         secondary = (self.fallback_language or "").strip()
         if not secondary or secondary == self.language:
-            return ""
+            return self._chinese_alias(tmdb_id, media_type)
         try:
             data = self.details(tmdb_id, media_type, language=secondary)
         except TMDBError:
-            return ""
+            return self._chinese_alias(tmdb_id, media_type)
         if media_type == "tv":
             title = data.get("name") or data.get("original_name") or ""
         else:
             title = data.get("title") or data.get("original_title") or ""
-        return title if is_chinese_title(title) else ""
+        if is_chinese_title(title):
+            return title
+        # Secondary language had no translation either: fall back to the
+        # country aliases (many JP/KR shows only have a CN/HK alias).
+        return self._chinese_alias(tmdb_id, media_type)
 
     def enrich(self, match: TMDBMatch, *, season: int | None = None, episode: int | None = None) -> TMDBMatch:
         try:
