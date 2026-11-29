@@ -91,7 +91,7 @@ def test_index_and_assets(tmp_path: Path):
         assert "my-rename" in index.text
         script = client.get("/assets/app.js")
         assert script.status_code == 200
-        assert "startScan" in script.text
+        assert "startRootScan" in script.text
 
 
 def test_basic_auth(tmp_path: Path, monkeypatch):
@@ -105,3 +105,40 @@ def test_basic_auth(tmp_path: Path, monkeypatch):
         assert client.get("/api/status").status_code == 401
         assert client.get("/api/status", auth=("admin", "wrong")).status_code == 401
         assert client.get("/api/status", auth=("admin", "secret")).status_code == 200
+
+
+def _wait_job(client, job_id):
+    import time
+
+    for _ in range(200):
+        response = client.get(f"/api/jobs/{job_id}")
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        if data["status"] in ("done", "error", "cancelled"):
+            return data
+        time.sleep(0.02)
+    raise AssertionError(f"job {job_id} did not finish")
+
+
+def test_rescan_and_root_removal_clear_scan_job_records(tmp_path: Path):
+    data = tmp_path / "data"
+    data.mkdir()
+    root = tmp_path / "library"
+    root.mkdir()
+    app = create_app(str(data))
+    with TestClient(app) as client:
+        client.put("/api/settings", json={"roots": [{"name": "lib", "path": str(root)}]})
+
+        first = client.post("/api/scan", json={"root": str(root)}).json()["job_id"]
+        assert _wait_job(client, first) is not None
+
+        # Starting a fresh scan of the same library supersedes the old job.
+        second = client.post("/api/scan", json={"root": str(root)}).json()["job_id"]
+        assert client.get(f"/api/jobs/{first}").status_code == 404
+        assert _wait_job(client, second) is not None
+
+        # Removing the library also drops its scan task records.
+        removed = client.put("/api/settings", json={"roots": []})
+        assert removed.status_code == 200
+        assert client.get(f"/api/jobs/{second}").status_code == 404

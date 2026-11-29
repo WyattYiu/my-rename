@@ -283,6 +283,8 @@ class ScanItem:
     candidates: list[TMDBMatch] = field(default_factory=list)
     proposed: str = ""
     proposed_folder: str = ""
+    group_index: int = 0           # 1-based position inside the current group
+    group_total: int = 0           # files discovered for the current group
     error: str = ""
     match_error: str = ""
 

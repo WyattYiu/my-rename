@@ -28,6 +28,7 @@
       <button class="nav-item" data-goto="scan">扫描整理</button>
       <button class="nav-item" data-goto="probe">媒体探测</button>
       <button class="nav-item" data-goto="cd2">CD2 助手</button>
+      <button class="nav-item" data-goto="history">历史</button>
       <button class="nav-item" data-goto="settings">设置</button>
     </nav>
     <div class="top-status">
@@ -45,7 +46,7 @@
           <h1>云盘影片，<span>自动整理</span></h1>
           <p>直接读取 CD2 的 115 目录，探测码流并匹配 TMDB；<br>按电影 / 电视剧 / 动漫 / 综艺 / 纪录片整理，不下载、不重新上传。</p>
           <div class="hero-actions">
-            <button class="btn primary" data-goto="scan">开始整理</button>
+            <button class="btn primary" data-goto="scan">整理</button>
             <button class="btn ghost" data-goto="settings">连接 TMDB</button>
           </div>
           <div class="hero-tags">
@@ -93,7 +94,7 @@
         <div>
           <div class="eyebrow">SCAN &amp; RENAME</div>
           <h1>扫描整理</h1>
-          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每部电影/电视剧信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
+          <p>从 CD2 挂载目录读取文件头，识别编码、分辨率、帧率、HDR 与音轨；每个分组信息齐全后立即自动整理，缺字段的分组跳过并生成失败汇总。新名称只使用 TMDB + 探测信息，不使用文件名兜底。</p>
         </div>
       </div>
 
@@ -104,52 +105,16 @@
             <p>加入列表即允许操作；每个库独立任务并行扫描</p>
           </div>
           <div class="inline-actions">
-            <button class="btn tiny primary" id="btn-scan-all">全部开始整理</button>
+            <button class="btn tiny primary" id="btn-scan-all">全部整理</button>
             <button class="btn tiny ghost" id="btn-scan-all-only">全部仅扫描</button>
             <button class="btn tiny ghost" id="btn-cancel-all">全部中断</button>
             <button class="btn tiny ghost" id="btn-scan-pick">选择目录</button>
+            <button class="btn tiny primary" id="btn-plan" disabled>整理选中</button>
           </div>
         </div>
         <div id="scan-roots" class="scan-roots"></div>
       </div>
 
-      <div class="card hidden" id="scan-results-card">
-        <div class="results-head">
-          <div class="chips" id="scan-stats"></div>
-          <div class="results-tools">
-            <label class="check"><input type="checkbox" id="only-review"> <span>只看匹配失败</span></label>
-            <input class="input search" id="item-filter" placeholder="筛选片名 / 路径 / 编码">
-            <button class="btn tiny ghost" id="btn-export-failures">导出失败 TXT</button>
-            <button class="btn tiny ghost" id="btn-select-all">全选</button>
-          </div>
-        </div>
-        <div class="match-failures hidden" id="match-failures">
-          <div class="match-fail-head">
-            <div><strong>TMDB 匹配失败汇总</strong> <span id="match-fail-summary" class="muted"></span></div>
-            <div class="inline-actions">
-              <button class="btn tiny ghost" id="btn-rematch-all">重新识别全部</button>
-            </div>
-          </div>
-          <div id="match-failure-list" class="match-failure-list"></div>
-        </div>
-        <div class="table-wrap">
-          <table class="items-table">
-            <thead>
-              <tr>
-                <th class="col-check"><input type="checkbox" id="check-all"></th>
-                <th colspan="6">原文件名 → 新名称（路径在下方）</th>
-                <th class="col-act"></th>
-              </tr>
-            </thead>
-            <tbody id="items-body"></tbody>
-          </table>
-        </div>
-        <div class="direct-progress hidden" id="direct-progress">
-          <div class="progress"><div class="progress-bar" id="direct-bar"></div></div>
-          <div class="progress-meta"><span id="direct-text">准备中…</span><span id="direct-pct">0%</span></div>
-        </div>
-
-      </div>
     </section>
 
     <!-- ============================ probe ============================ -->
@@ -357,6 +322,20 @@
       </div>
     </section>
 
+    <section class="page" id="page-history">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">HISTORY</div>
+          <h1>操作历史</h1>
+          <p>每次实际整理都会记录。撤销会按记录把文件移回原路径，并清理本次创建的空目标目录。</p>
+        </div>
+        <button class="btn tiny ghost" id="btn-history-refresh">刷新</button>
+      </div>
+      <div class="card">
+        <div id="history-list" class="history-list"><div class="empty">加载中…</div></div>
+      </div>
+    </section>
+
   <dialog id="path-picker-modal" class="modal">
     <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
     <div class="modal-head">
@@ -378,6 +357,14 @@
     </div>
   </dialog>
   </main>
+
+  <div id="selection-bar" class="selection-bar hidden">
+    <div class="selection-info">已选 <strong id="selection-count">0</strong> 个文件 · <span id="selection-groups">0</span> 组</div>
+    <div class="selection-actions">
+      <button class="btn tiny ghost" id="selection-clear">清除选择</button>
+      <button class="btn tiny primary" id="selection-plan">整理选中</button>
+    </div>
+  </div>
 
   <!-- ============================ match modal ============================ -->
   <dialog id="match-modal" class="modal">
@@ -452,7 +439,7 @@
     <div class="modal-head">
       <div>
         <div class="eyebrow">RENAME PREVIEW</div>
-        <h2>改名预览</h2>
+        <h2 id="plan-title">改名预览</h2>
       </div>
       <div class="chips" id="plan-chips"></div>
     </div>
@@ -467,7 +454,7 @@
       <div id="apply-results"></div>
     </div>
     <div class="modal-foot plan-foot">
-      <label class="check confirm-check"><input type="checkbox" id="plan-confirm"> <span>我已确认，只改名称、不移动文件</span></label>
+      <label class="check confirm-check"><input type="checkbox" id="plan-confirm"> <span id="plan-confirm-label">我已确认，只改名称、不移动文件</span></label>
       <div class="foot-actions">
         <button class="btn ghost" id="btn-dry-run">预览（不改盘）</button>
         <button class="btn danger" id="btn-apply">执行改名</button>

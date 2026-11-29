@@ -10,7 +10,7 @@ import queue
 import threading
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -27,7 +27,7 @@ from .naming import (
 from .probe import ProbeError, ProbeRunner
 from .tmdb import TMDBClient, TMDBError
 from .websource import best_web_source
-from .cd2_grpc import download_url, list_subfiles
+from .cd2_grpc import download_url, force_expire_dir_cache, list_subfiles
 
 log = logging.getLogger(__name__)
 
@@ -301,11 +301,13 @@ def scan_root(
     progress: Callable[[int, int, str], None] | None = None,
     cancel_event=None,
     fast: bool = False,
+    refresh: bool = False,
     mode: str = "inplace",
     on_item: Callable[[ScanItem], None] | None = None,
     on_group_done: Callable[[list[ScanItem]], None] | None = None,
     target_root: str | None = None,
     on_discovered: Callable[[int], None] | None = None,
+    on_stage: Callable[[str, str], None] | None = None,
     live_settings: Settings | None = None,
     pause_event=None,
     on_probe_backoff: Callable[[int, float], None] | None = None,
@@ -339,11 +341,18 @@ def scan_root(
     # historical one-file-at-a-time pacing.
     sequential = use_probe and interval > 0 and workers <= 1
     total_steps = total * (2 if use_probe else 1)
+    probe_kwargs = {"refresh": True} if refresh else {}
+
+    def local_probe(entry):
+        if on_stage is not None:
+            on_stage(entry.path, "probing")
+        return probe_runner.probe(entry.path, **probe_kwargs)
+
     if use_probe and total and not sequential:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe") as pool:
             futures = {}
             for index, entry in enumerate(files):
-                futures[pool.submit(probe_runner.probe, entry.path)] = index
+                futures[pool.submit(local_probe, entry)] = index
             done = 0
             for future in as_completed(futures):
                 if cancel_event is not None and cancel_event.is_set():
@@ -376,6 +385,8 @@ def scan_root(
         progress(0, total_steps, "按间隔逐个探测" if sequential else "已跳过媒体探测")
 
     group_keys = [_group_dir(entry.path) for entry in files]
+    group_totals = Counter(group_keys)
+    group_done: dict[str, int] = {}
     pending_group: list[ScanItem] = []
     for index, entry in enumerate(files):
         if cancel_event is not None and cancel_event.is_set():
@@ -388,8 +399,10 @@ def scan_root(
             time.sleep(current_interval)
         if sequential:
             _refresh_probe_runner(probe_runner, live_settings)
+            if on_stage is not None:
+                on_stage(entry.path, "probing")
             try:
-                media_by_index[index] = probe_runner.probe(entry.path)
+                media_by_index[index] = probe_runner.probe(entry.path, **probe_kwargs)
                 stats["probed"] += 1
             except ProbeError as exc:
                 media_by_index[index] = None
@@ -402,12 +415,16 @@ def scan_root(
                 stats["probe_failed"] += 1
                 time.sleep(3)
             progress(index * 2 + 1, total_steps, f"解析媒体信息 {index + 1}/{total}")
+        if on_stage is not None:
+            on_stage(entry.path, "recognizing")
         parsed = parse_release_name(entry.name)
         media = media_by_index.get(index)
         parsed.web_source = best_web_source(
             parsed.web_source, (media or {}).get("web_source")
         )
         error = errors_by_index.get(index, "")
+        group_key = group_keys[index]
+        group_done[group_key] = group_done.get(group_key, 0) + 1
         item = ScanItem(
             path=entry.path,
             name=entry.name,
@@ -415,6 +432,8 @@ def scan_root(
             mtime=entry.mtime,
             release=parsed,
             media=media,
+            group_index=group_done[group_key],
+            group_total=group_totals.get(group_key, 0),
             error=error,
         )
 
@@ -488,6 +507,7 @@ def scan_cd2(
     progress: Callable[[int, int, str], None] | None = None,
     cancel_event=None,
     fast: bool = False,
+    refresh: bool = False,
     mode: str = "inplace",
     on_item: Callable[[ScanItem], None] | None = None,
     on_group_done: Callable[[list[ScanItem]], None] | None = None,
@@ -515,6 +535,7 @@ def scan_cd2(
     file_queue: queue.Queue = queue.Queue()
     stop_marker = object()
     discovery = {"count": 0, "truncated": False, "error": None}
+    group_totals: dict[str, int] = {}
 
     def discover():
         stack = [base]
@@ -525,6 +546,14 @@ def scan_cd2(
                     break
                 _wait_if_paused(pause_event, cancel_event)
                 current = stack.pop()
+                if refresh:
+                    force_expire_dir_cache(
+                        settings.data.get("cd2_url") or "",
+                        current,
+                        username=settings.data.get("cd2_username", ""),
+                        password=settings.data.get("cd2_password", ""),
+                        token=settings.data.get("cd2_token", ""),
+                    )
                 entries = None
                 for attempt in range(3):
                     try:
@@ -564,6 +593,8 @@ def scan_cd2(
                         continue
                     if _skip_file(entry["name"], int(entry.get("size") or 0), settings):
                         continue
+                    gkey = _group_dir(entry["path"])
+                    group_totals[gkey] = group_totals.get(gkey, 0) + 1
                     file_queue.put(FileEntry(
                         path=entry["path"], name=entry["name"],
                         size=int(entry.get("size") or 0), mtime=float(entry.get("mtime") or 0),
@@ -626,13 +657,15 @@ def scan_cd2(
                 password=settings.data.get("cd2_password", ""),
                 token=settings.data.get("cd2_token", ""),
             )
+            probe_kwargs = {"refresh": True} if refresh else {}
             media = probe_runner.probe_remote(
-                entry.path, url, size=entry.size, mtime=entry.mtime,
+                entry.path, url, size=entry.size, mtime=entry.mtime, **probe_kwargs,
             )
             return media, ""
         except Exception as exc:
             return None, f"{type(exc).__name__}: {exc}"
 
+    group_done: dict[str, int] = {}
     workers = _probe_workers(settings)
     pending: deque = deque()
     submitted = 0
@@ -721,9 +754,13 @@ def scan_cd2(
             parsed.web_source = best_web_source(
                 parsed.web_source, (media or {}).get("web_source")
             )
+            group_key = _group_dir(entry.path)
+            group_done[group_key] = group_done.get(group_key, 0) + 1
             item = ScanItem(
                 path=entry.path, name=entry.name, size=entry.size,
                 mtime=entry.mtime, release=parsed, media=media, error=error,
+                group_index=group_done[group_key],
+                group_total=group_totals.get(group_key, 0),
             )
             if tmdb.enabled and parsed.title:
                 if on_stage is not None:

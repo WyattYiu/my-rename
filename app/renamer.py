@@ -10,6 +10,7 @@ import time
 import uuid
 import posixpath
 from collections import OrderedDict
+from collections.abc import Callable
 
 from .config import Settings
 from .db import Database
@@ -944,6 +945,7 @@ def apply_plan(
     dry_run: bool = True,
     confirm: bool = False,
     settings: Settings | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
 ) -> dict:
     if not dry_run and not confirm:
         raise PlanError("实际执行需要 confirm=true")
@@ -953,16 +955,19 @@ def apply_plan(
             raise PlanError("CD2 原生计划缺少连接配置")
         return _apply_plan_cd2(
             plan, db, ops, settings,
-            dry_run=dry_run, confirm=confirm,
+            dry_run=dry_run, confirm=confirm, progress=progress,
         )
     # File and sidecar operations first, folder operations last.
     order = {"file": 0, "sidecar": 1, "folder": 2}
     ops = sorted(ops, key=lambda op: (order.get(op.get("kind"), 9), op.get("source", "")))
+    total_ops = len(ops)
 
     results: list[dict] = []
     batch_id = uuid.uuid4().hex
     with _APPLY_LOCK:
-        for op in ops:
+        for index, op in enumerate(ops):
+            if progress is not None:
+                progress(index + 1, total_ops, op.get("source", ""))
             entry = dict(op)
             if op.get("status") != "ok":
                 entry["result"] = "skipped"
@@ -1082,6 +1087,7 @@ def apply_plan(
 def _apply_plan_cd2(
     plan: dict, db: Database, ops: list[dict], settings: Settings,
     *, dry_run: bool, confirm: bool,
+    progress: Callable[[int, int, str], None] | None = None,
 ) -> dict:
     url = settings.data.get("cd2_url") or ""
     auth = {
@@ -1091,8 +1097,11 @@ def _apply_plan_cd2(
     }
     results: list[dict] = []
     batch_id = uuid.uuid4().hex
+    total_ops = len(ops)
     with _APPLY_LOCK:
-        for op in ops:
+        for index, op in enumerate(ops):
+            if progress is not None:
+                progress(index + 1, total_ops, op.get("source", ""))
             entry = dict(op)
             if op.get("status") != "ok":
                 entry["result"] = "skipped"

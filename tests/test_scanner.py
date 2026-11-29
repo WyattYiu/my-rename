@@ -73,6 +73,8 @@ def test_scan_cd2_uses_probe_pool(monkeypatch, tmp_path: Path):
 
     # Discovery order is preserved even though probing ran in parallel.
     assert [item.name for item in items] == [Path(path).name for path in files]
+    assert [item.group_index for item in items] == list(range(1, 9))
+    assert max(item.group_total for item in items) == 8
     assert len(groups) == 1 and len(groups[0]) == 8
     assert 2 <= probe.peak <= 4
     assert result["stats"]["probed"] == 8

@@ -25,7 +25,7 @@ from .cd2_monitor import CD2Monitor, test_cd2
 from .cd2_grpc import download_url, find_file, force_expire_dir_cache, list_subfiles
 from .config import Settings, SettingsError
 from .db import Database
-from .jobs import JobManager
+from .jobs import JobManager, apply_group_override, group_override
 from .naming import parse_release_name
 from .probe import ProbeError, ProbeRunner
 from .probe import ffprobe as ff
@@ -120,6 +120,7 @@ class ScanRequest(BaseModel):
     mode: str = "organize"
     auto_organize: bool = False
     target_root: str | None = None
+    refresh: bool = False
 
 
 class ProbeRequest(BaseModel):
@@ -159,11 +160,14 @@ class ProposeRequest(BaseModel):
 
 class QueueGroupRequest(BaseModel):
     items: list[PlanItemRequest] = Field(default_factory=list)
+    defer: bool = False
+
 
 
 class ApplyGroupRequest(BaseModel):
     items: list[PlanItemRequest] = Field(default_factory=list)
     target_root: str | None = None
+    progress_id: str | None = None
 
 
 class PlanRequest(BaseModel):
@@ -215,6 +219,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     db = Database(db_path)
     db.init()
     jobs = JobManager(db, max_workers=10)
+    apply_progress: dict[str, dict] = {}
+    apply_progress_lock = threading.RLock()
     plans = PlanStore()
     cd2_monitor = CD2Monitor(
         settings.data.get("cd2_watch_dirs", []),
@@ -393,7 +399,27 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @app.put("/api/settings")
     def put_settings(payload: dict):
+        before_roots = {
+            str(root.get("path") or "")
+            for root in (settings.data.get("roots") or [])
+            if isinstance(root, dict)
+        }
         settings.update(payload)
+        after_roots = {
+            str(root.get("path") or "")
+            for root in (settings.data.get("roots") or [])
+            if isinstance(root, dict)
+        }
+        removed = before_roots - after_roots
+        if removed:
+            prefs = settings.data.get("scan_prefs") or {}
+            for root_path in removed:
+                if not root_path:
+                    continue
+                jobs.clear_scan_root(root_path)
+                db.delete_probe_cache_prefix(root_path)
+                prefs.pop(root_path, None)
+            settings.save()
         return {"ok": True, "settings": settings.public()}
 
     # ------------------------------------------------------------------
@@ -613,6 +639,13 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def start_scan(payload: ScanRequest):
         limit = int(settings.data.get("max_parallel_scans", 5))
         root_path, _root = _resolve_root(payload.root)
+        # A fresh scan supersedes the previous scan task for this library: drop
+        # its stored job/result so an interrupted run cannot linger in history.
+        jobs.clear_scan_root(root_path, keep_active=True)
+        if payload.refresh:
+            # An interrupted run is restarted from scratch: do not retain its
+            # probe cache either, so the new pass cannot reuse old results.
+            db.delete_probe_cache_prefix(root_path)
         native = bool(settings.data.get("cd2_native", True)) or not os.path.isdir(root_path)
         mode_value = "organize" if payload.mode == "organize" else "inplace"
         scan_prefs = settings.data.setdefault("scan_prefs", {})
@@ -641,12 +674,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         def on_item(item):
             partial.append(item.to_dict())
             item_states[item.path] = "recognized"
-            auto_states[posixpath.dirname(item.path)] = {"status": "recognized", "total": 0}
+            group_key = posixpath.dirname(item.path)
+            current = auto_states.get(group_key) or {}
+            if current.get("status") not in ("queued", "organizing", "done"):
+                auto_states[group_key] = {
+                    "status": "probing",
+                    "done": item.group_index,
+                    "total": item.group_total,
+                    "current": item.path,
+                }
 
         def on_stage(path, stage):
             job = job_holder.get("job")
             if job is not None:
                 job.scan_stage = stage
+                job.current_file = path
 
         def on_probe_backoff(streak, delay):
             job = job_holder.get("job")
@@ -677,13 +719,42 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             queue_lock = threading.RLock()
             scan_finished = threading.Event()
             queue_worker = None
+            group_lock = threading.RLock()
+            group_overrides: dict[str, dict] = {}
+            group_items_store: dict[str, list] = {}
+            done_groups: set[str] = set()
+
+            def group_requests(group_items, override=None):
+                requests = []
+                for item in group_items:
+                    if isinstance(item, dict):
+                        request = dict(item)
+                    else:
+                        match = item.match
+                        if match is None and not (override and override.get("tmdb_id")):
+                            continue
+                        request = {
+                            "path": item.path,
+                            "mode": mode,
+                            "tmdb_id": match.tmdb_id if match else None,
+                            "media_type": match.media_type if match else None,
+                            "season": item.release.season if item.release else None,
+                            "episode": item.release.episode if item.release else None,
+                        }
+                    requests.append(apply_group_override(request, override))
+                return requests
 
             def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock):
                 job = job_holder.get("job")
                 if job is not None:
                     job.scan_stage = "organizing"
                 with stats_lock:
-                    auto_states[group_key] = {"status": "organizing", "total": total}
+                    auto_states[group_key] = {
+                        "status": "organizing",
+                        "done": 0,
+                        "total": total,
+                        "current": "",
+                    }
                     for request in requests:
                         item_states[request["path"]] = "organizing"
                 plan_data = (
@@ -718,10 +789,25 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                             for request in requests:
                                 item_states[request["path"]] = "skipped"
                     return
+                def on_apply_progress(done, total_ops, current):
+                    job = job_holder.get("job")
+                    if job is not None and current:
+                        job.current_file = current
+                    with stats_lock:
+                        auto_states[group_key] = {
+                            "status": "organizing",
+                            "done": min(done, total) if total else done,
+                            "total": total,
+                            "current": current or "",
+                        }
+                        if current:
+                            item_states[current] = "organizing"
+
                 try:
                     result = apply_plan(
                         plan_data, db, sources=[op["source"] for op in ok_ops],
                         dry_run=False, confirm=True, settings=snapshot,
+                        progress=on_apply_progress,
                     )
                 except Exception:
                     with stats_lock:
@@ -755,8 +841,32 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                             if manual_queue:
                                 entry = manual_queue.pop(0)
                         if entry is not None:
+                            key = entry["key"]
+                            override = group_override(entry["items"])
+                            with group_lock:
+                                done = key in done_groups
+                                stored = group_items_store.get(key)
+                            if entry.get("defer") and not done:
+                                # Remember the manual fields and let on_group_done
+                                # apply them to every episode of the complete group.
+                                with group_lock:
+                                    group_overrides[key] = override
+                                with stats_lock:
+                                    auto_states[key] = {"status": "queued", "total": len(entry["items"])}
+                                continue
+                            if done:
+                                with stats_lock:
+                                    status = (auto_states.get(key) or {}).get("status")
+                                if status in ("done", "organizing"):
+                                    continue
+                                items = stored or entry["items"]
+                            else:
+                                items = entry["items"]
+                            requests = group_requests(items, override)
+                            if not requests:
+                                continue
                             process_requests(
-                                entry["items"], len(entry["items"]), entry["key"],
+                                requests, len(requests), key,
                                 worker_runner, worker_tmdb, stats_lock,
                             )
                             continue
@@ -773,6 +883,17 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
             def on_group_done(group_items):
                 group_key = posixpath.dirname(group_items[0].path)
+                with group_lock:
+                    done_groups.add(group_key)
+                    group_items_store[group_key] = group_items
+                    override = group_overrides.pop(group_key, None)
+                if override is None:
+                    with queue_lock:
+                        for index, entry in enumerate(manual_queue):
+                            if entry.get("defer") and entry.get("key") == group_key:
+                                override = group_override(entry["items"])
+                                manual_queue.pop(index)
+                                break
                 if not payload.auto_organize:
                     auto_states[group_key] = {"status": "recognized", "total": len(group_items)}
                     return
@@ -783,24 +904,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     for item in group_items:
                         item_states[item.path] = "probe_error"
                     return
-                if any(item.match is None for item in group_items):
+                unmatched = any(item.match is None for item in group_items)
+                if unmatched and not (override and override.get("tmdb_id")):
                     auto_stats["skipped"] += 1
                     auto_states[group_key] = {"status": "review", "total": len(group_items)}
                     for item in group_items:
                         item_states[item.path] = "review"
                     return
-                requests = []
-                for item in group_items:
-                    match = item.match
-                    requests.append({
-                        "path": item.path,
-                        "mode": mode,
-                        "tmdb_id": match.tmdb_id,
-                        "media_type": match.media_type,
-                        "season": item.release.season if item.release else None,
-                        "episode": item.release.episode if item.release else None,
-                    })
-                process_requests(requests, len(group_items), group_key, runner, tmdb, stats_lock)
+                requests = group_requests(group_items, override)
+                if not requests:
+                    auto_stats["skipped"] += 1
+                    auto_states[group_key] = {"status": "review", "total": len(group_items)}
+                    for item in group_items:
+                        item_states[item.path] = "review"
+                    return
+                process_requests(requests, len(requests), group_key, runner, tmdb, stats_lock)
 
             try:
                 mode = "organize" if payload.mode == "organize" else "inplace"
@@ -811,7 +929,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     result = scan_cd2(
                         root_path, snapshot, runner, tmdb,
                         progress=progress, cancel_event=cancel_event,
-                        fast=payload.fast, mode=mode, on_item=on_item_inner,
+                        fast=payload.fast, refresh=payload.refresh, mode=mode, on_item=on_item_inner,
                         on_group_done=on_group_done, target_root=payload.target_root,
                         on_discovered=on_discovered,
                         live_settings=settings,
@@ -825,9 +943,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     result = scan_root(
                         root_path, snapshot, runner, tmdb,
                         progress=progress, cancel_event=cancel_event,
-                        fast=payload.fast, mode=mode, on_item=on_item_inner,
+                        fast=payload.fast, refresh=payload.refresh, mode=mode, on_item=on_item_inner,
                         on_group_done=on_group_done, target_root=payload.target_root,
                         on_discovered=on_discovered,
+                        on_stage=on_stage,
                         live_settings=settings,
                         pause_event=(job_holder.get("job").pause_event if job_holder.get("job") else None),
                         on_probe_backoff=on_probe_backoff,
@@ -838,7 +957,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     scan_finished.set()
                     if queue_worker is not None:
                         queue_worker.join()
-                    result["items"] = [item for item in result.get("items", []) if item.get("path") not in processed_paths]
+                    # Keep auto-organized items in the result so the UI can show
+                    # them in the 已整理 tab; mark them read-only.
+                    for item in result.get("items", []):
+                        if item.get("path") in processed_paths:
+                            item["organized"] = True
                     result["auto"] = auto_stats
                     result["auto_states"] = auto_states
                     result["item_states"] = item_states
@@ -919,6 +1042,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             live.manual_queue.append({
                 "key": group_key,
                 "items": [item.model_dump() for item in payload.items],
+                "defer": bool(payload.defer),
             })
             live.auto_states[group_key] = {"status": "queued", "total": len(payload.items)}
             for item in payload.items:
@@ -929,10 +1053,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def apply_group(payload: ApplyGroupRequest):
         if not payload.items:
             raise HTTPException(status_code=400, detail="没有可整理的文件")
+        progress_id = payload.progress_id or ""
+
+        def publish(**state) -> None:
+            if not progress_id:
+                return
+            with apply_progress_lock:
+                apply_progress[progress_id] = dict(state)
+                while len(apply_progress) > 200:
+                    apply_progress.pop(next(iter(apply_progress)))
+
         runner = _make_probe(settings, db)
         tmdb = _make_tmdb(settings, db)
         requests = [item.model_dump() for item in payload.items]
         native = any(not os.path.isfile(item["path"]) for item in requests)
+        publish(status="planning", done=0, total=len(requests), current="")
         try:
             plan_data = (
                 build_plan_cd2(requests, settings, db, runner, tmdb, target_root=payload.target_root)
@@ -943,15 +1078,39 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             tmdb.close()
         summary = plan_data.get("summary", {})
         if int(summary.get("files", 0)) < len(requests):
+            publish(status="done", done=0, total=len(requests), current="")
             return {"ok": False, "reason": "incomplete", "warnings": plan_data.get("warnings", [])}
         ok_ops = [op for op in plan_data.get("ops", []) if op.get("status") == "ok"]
         if not ok_ops:
+            publish(status="done", done=0, total=len(requests), current="")
             return {"ok": False, "reason": "conflict" if summary.get("conflict") else "skipped", "warnings": plan_data.get("warnings", [])}
-        result = apply_plan(
-            plan_data, db, sources=[op["source"] for op in ok_ops],
-            dry_run=False, confirm=True, settings=settings,
-        )
+        publish(status="organizing", done=0, total=len(ok_ops), current="")
+
+        def on_progress(done, total_ops, current):
+            publish(
+                status="organizing", done=done, total=total_ops,
+                current=current or "",
+            )
+
+        try:
+            result = apply_plan(
+                plan_data, db, sources=[op["source"] for op in ok_ops],
+                dry_run=False, confirm=True, settings=settings,
+                progress=on_progress,
+            )
+        except Exception:
+            publish(status="error", done=0, total=len(ok_ops), current="")
+            raise
+        publish(status="done", done=len(ok_ops), total=len(ok_ops), current="")
         return {"ok": True, "result": result}
+
+    @app.get("/api/apply-progress/{progress_id}")
+    def get_apply_progress(progress_id: str):
+        with apply_progress_lock:
+            state = apply_progress.get(progress_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="进度不存在")
+        return state
 
     @app.get("/api/jobs/{job_id}/result")
     def get_job_result(job_id: str):

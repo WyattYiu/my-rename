@@ -12,33 +12,31 @@
     selected: new Set(),
     groups: new Map(),
     matchGroupPaths: null,
-    scanLogText: "",
     mediaLogText: "",
     probeLogText: "",
     previewLogText: "",
     overrides: new Map(),
-    jobId: null,
     pollTimer: null,
     scanTasks: [],
-    scanRoots: new Set(),
     scanModes: new Map(),
     scanTargets: new Map(),
     scanFastRoots: new Set(),
     scanTargetPath: "",
     scanRunning: false,
+    scanEpoch: 0,
+    forceRescan: new Set(),
     reprobeBusy: false,
+    previewBusy: false,
+    scanSession: 0,
+    planGroups: [],
+    planApplied: false,
     reprobePaths: new Set(),
     failureReportItems: [],
     appliedPaths: new Set(),
     autoStates: {},
     scanSort: "seen_desc",
-    scanTab: "normal",
-    scanMediaTab: "movie",
-    scanSearch: "",
-    scanSearchMode: "fuzzy",
-    expandAllMode: null,
     scanTabsByRoot: new Map(),
-    scanMediaByRoot: new Map(),
+    scanCategoryByRoot: new Map(),
     scanSearchByRoot: new Map(),
     scanSearchModeByRoot: new Map(),
     expandAllByRoot: new Map(),
@@ -90,6 +88,7 @@
       localStorage.setItem(SCAN_CONFIG_KEY, JSON.stringify({
         modes: Array.from(state.scanModes.entries()),
         targets: Array.from(state.scanTargets.entries()),
+        force: Array.from(state.forceRescan),
       }));
     } catch (_) {}
   }
@@ -100,6 +99,7 @@
       if (!data) return;
       for (const [path, mode] of data.modes || []) state.scanModes.set(path, mode);
       for (const [path, target] of data.targets || []) state.scanTargets.set(path, target);
+      for (const path of data.force || []) state.forceRescan.add(path);
     } catch (_) {}
   }
 
@@ -242,11 +242,13 @@
     $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.goto === name));
     $$(".page").forEach((page) => page.classList.toggle("active", page.id === "page-" + name));
     if (name === "settings") fillSettings();
+    if (name === "history") renderHistory().catch((error) => toast(error.message, true));
     if (name === "cd2") loadCd2().catch((error) => toast(error.message, true));
     if (name === "dashboard") {
       loadStatus().catch(() => {});
       loadDashboardActive().catch(() => {});
     }
+    updateSelection();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -297,6 +299,110 @@
     }
   }
 
+  async function renderHistory() {
+    const box = $("#history-list");
+    if (!box) return;
+    box.innerHTML = `<div class="empty">加载中…</div>`;
+    try {
+      const batches = await api("/api/history?limit=30");
+      if (!batches.length) {
+        box.innerHTML = `<div class="empty">还没有实际整理记录</div>`;
+        return;
+      }
+      box.innerHTML = batches.map((batch) => {
+        const summary = batch.summary || {};
+        const undone = batch.status === "undone";
+        const partial = batch.status === "undo_partial";
+        const dry = !!batch.dry_run;
+        const undoable = !dry && !undone && (summary.renamed || 0) > 0;
+        return `<div class="history-item">
+          <div>
+            <div class="history-title"><strong>${esc(fmtDate(batch.created_at))}</strong>
+              <span class="badge">${dry ? "预览" : "整理"}</span>
+              <span class="badge ${undone ? "" : partial ? "warn" : "ok"}">${undone ? "已撤销" : partial ? "部分撤销" : "已完成"}</span>
+            </div>
+            <div class="history-meta">改名 ${summary.renamed || 0} · 冲突 ${summary.conflict || 0} · 失败 ${summary.error || 0}${batch.undone_at ? ` · 撤销于 ${esc(fmtDate(batch.undone_at))}` : ""}</div>
+          </div>
+          ${undoable ? `<button class="btn tiny ghost" data-history-undo="${esc(batch.id)}">撤销</button>` : ""}
+        </div>`;
+      }).join("");
+    } catch (error) {
+      box.innerHTML = `<div class="errtxt">${esc(error.message)}</div>`;
+    }
+  }
+
+  async function restoreUndoneToScan(data) {
+    const restored = (data.results || []).filter((row) => row.result === "restored");
+    if (!restored.length) return;
+    const sources = new Set(restored.map((row) => row.source));
+    const missing = new Set();
+    for (const source of sources) {
+      const item = state.items.find((row) => row.path === source);
+      if (!item) {
+        missing.add(source);
+        continue;
+      }
+      const group = groupsForRoot(item.rootPath).find((entry) =>
+        entry.group.some((member) => member.path === source)
+      );
+      if (group) {
+        for (const member of group.group) delete state.autoStates[dirname(member.path)];
+      }
+      item.organized = false;
+      item.autoStatus = "";
+      state.overrides.delete(source);
+      state.appliedPaths.delete(source);
+    }
+    if (missing.size) {
+      try {
+        const jobs = await api("/api/jobs?limit=30");
+        const latest = new Map();
+        for (const job of jobs) {
+          if (job.kind !== "scan") continue;
+          const meta = job.meta || {};
+          if (!meta.root || latest.has(meta.root)) continue;
+          latest.set(meta.root, job);
+        }
+        for (const job of latest.values()) {
+          let payload;
+          try { payload = await api(`/api/jobs/${job.id}/result`); } catch (_) { continue; }
+          const result = payload.result || {};
+          for (const item of result.items || []) {
+            if (!missing.has(item.path)) continue;
+            if (state.items.some((row) => row.path === item.path)) continue;
+            item.rootPath = (job.meta || {}).root || "";
+            item.mode = (job.meta || {}).mode || "inplace";
+            item.organized = false;
+            item.autoStatus = "";
+            state.items.push(item);
+            const group = groupsForRoot(item.rootPath).find((entry) =>
+              entry.group.some((member) => member.path === item.path)
+            );
+            if (group) {
+              for (const member of group.group) delete state.autoStates[dirname(member.path)];
+            }
+            missing.delete(item.path);
+          }
+        }
+      } catch (_) {}
+    }
+    renderItems();
+    updateSelection();
+  }
+
+  async function undoHistoryBatch(batchId) {
+    if (!(await confirmDialog("撤销这一批整理？\n文件会按记录移回原路径；本次创建的空目标目录会清理。", { title: "撤销整理", okText: "撤销", danger: true }))) return;
+    try {
+      const data = await api(`/api/history/${batchId}/undo`, { method: "POST" });
+      await restoreUndoneToScan(data);
+      toast(`已撤销：还原 ${data.summary?.restored || 0} 项`);
+      await loadStatus();
+      await renderHistory();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
   function showLog(title, text) {
     $("#log-title").textContent = title;
     const lines = String(text || "暂无日志").split("\n");
@@ -318,19 +424,39 @@
     return Array.from(grouped.entries()).map(([key, group]) => ({ key, group }));
   }
 
+  function rootCategoryTab(rootPath) {
+    return state.scanCategoryByRoot.get(rootPath) || "all";
+  }
+
   function rootScanCounts(rootPath) {
     const groups = groupsForRoot(rootPath).map((entry) => entry.group);
-    const media = state.scanMediaByRoot.get(rootPath) || "movie";
-    const visible = groups.filter((group) => (groupMediaType(group) === "tv") === (media === "tv"));
-    const pending = visible.filter((group) => PENDING_STATUSES.has(groupStatusFor(group))).length;
+    const category = rootCategoryTab(rootPath);
+    const categoryGroups = category === "all" ? groups : groups.filter((group) => groupCategory(group) === category);
+    const task = (state.scanTasks || []).find((entry) => entry.path === rootPath);
+    const running = !!task && ["queued", "running"].includes(task.status);
+    const buckets = { scanning: 0, pending: 0, done: 0 };
+    for (const group of categoryGroups) {
+      buckets[groupStatusBucket(group, running)] += 1;
+    }
+    const categories = {};
+    for (const { value } of CATEGORY_TABS) categories[value] = 0;
+    for (const group of groups) categories[groupCategory(group)] += 1;
+    let tab = state.scanTabsByRoot.get(rootPath);
+    if (!["scanning", "pending", "done"].includes(tab)) {
+      if (!groups.length) tab = "scanning";
+      else if (running && buckets.scanning) tab = "scanning";
+      else tab = buckets.pending ? "pending" : "done";
+    }
     return {
       groups: groups.length,
-      movies: groups.filter((group) => groupMediaType(group) !== "tv").length,
-      tv: groups.filter((group) => groupMediaType(group) === "tv").length,
-      normal: visible.length - pending,
-      pending,
-      media,
-      tab: state.scanTabsByRoot.get(rootPath) || "normal",
+      categories,
+      category,
+      running,
+      buckets,
+      scanning: buckets.scanning,
+      pending: buckets.pending,
+      done: buckets.done,
+      tab,
       search: state.scanSearchByRoot.get(rootPath) || "",
       searchMode: state.scanSearchModeByRoot.get(rootPath) || "fuzzy",
       expand: state.expandAllByRoot.get(rootPath) || "",
@@ -341,15 +467,16 @@
     const counts = rootScanCounts(rootPath);
     return `<div class="root-scan-controls" data-root-controls="${esc(rootPath)}">
       <div class="scan-tabs">
-        <button class="scan-tab ${counts.tab === "normal" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="normal">正常扫描 <span class="root-normal-count">${counts.normal}</span></button>
-        <button class="scan-tab ${counts.tab === "pending" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="pending">待处理队列 <span class="root-pending-count">${counts.pending}</span></button>
+        <button class="scan-tab ${counts.tab === "scanning" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="scanning">扫描识别中 <span class="root-scanning-count">${counts.scanning} 组</span></button>
+        <button class="scan-tab ${counts.tab === "pending" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="pending">待处理 <span class="root-pending-count">${counts.pending} 组</span></button>
+        <button class="scan-tab ${counts.tab === "done" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="done">已整理 <span class="root-done-count">${counts.done} 组</span></button>
       </div>
-      <div class="scan-tabs media-tabs">
-        <button class="scan-tab ${counts.media === "movie" ? "active" : ""}" data-root-media-tab="${esc(rootPath)}" data-value="movie">电影 <span class="root-movie-count">${counts.movies}</span></button>
-        <button class="scan-tab ${counts.media === "tv" ? "active" : ""}" data-root-media-tab="${esc(rootPath)}" data-value="tv">电视剧 <span class="root-tv-count">${counts.tv}</span></button>
+      <div class="scan-tabs category-tabs">
+        <button class="scan-tab ${counts.category === "all" ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="all">全部 <span class="root-all-count">${counts.groups} 组</span></button>
+        ${CATEGORY_TABS.map(({ value, label }) => `<button class="scan-tab ${counts.category === value ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="${value}">${label} <span class="root-${value}-count">${counts.categories[value]} 组</span></button>`).join("")}
       </div>
       <div class="scan-searchbar">
-        <input class="input" data-root-search="${esc(rootPath)}" value="${esc(counts.search)}" placeholder="搜索电影 / 电视剧标题或 TMDB ID">
+        <input class="input" data-root-search="${esc(rootPath)}" value="${esc(counts.search)}" placeholder="搜索片名 / 标题 / TMDB ID">
         <div class="scan-search-mode">
           <button type="button" class="${counts.searchMode === "exact" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="exact">精确</button>
           <button type="button" class="${counts.searchMode === "fuzzy" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="fuzzy">模糊</button>
@@ -365,12 +492,18 @@
       const controls = card.querySelector("[data-root-controls]");
       if (!controls) continue;
       const counts = rootScanCounts(rootPath);
-      controls.querySelector(".root-normal-count").textContent = counts.normal;
-      controls.querySelector(".root-pending-count").textContent = counts.pending;
-      controls.querySelector(".root-movie-count").textContent = counts.movies;
-      controls.querySelector(".root-tv-count").textContent = counts.tv;
+      for (const key of ["scanning", "pending", "done"]) {
+        const node = controls.querySelector(`.root-${key}-count`);
+        if (node) node.textContent = `${counts[key]} 组`;
+      }
+      for (const { value } of CATEGORY_TABS) {
+        const node = controls.querySelector(`.root-${value}-count`);
+        if (node) node.textContent = `${counts.categories[value]} 组`;
+      }
+      const allNode = controls.querySelector(".root-all-count");
+      if (allNode) allNode.textContent = `${counts.groups} 组`;
       controls.querySelectorAll("[data-root-status-tab]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.tab));
-      controls.querySelectorAll("[data-root-media-tab]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.media));
+      controls.querySelectorAll("[data-root-category-tab]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.category));
       controls.querySelectorAll("[data-root-search-mode]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.searchMode));
       const input = controls.querySelector("[data-root-search]");
       if (input && document.activeElement !== input && input.value !== counts.search) input.value = counts.search;
@@ -416,11 +549,6 @@
 
     const container = $("#scan-roots");
     if (!container) return;
-    const valid = new Set(roots.map((root) => root.path));
-    for (const path of Array.from(state.scanRoots)) {
-      if (!valid.has(path)) state.scanRoots.delete(path);
-    }
-    if (!state.scanRoots.size) roots.forEach((root) => state.scanRoots.add(root.path));
     container.innerHTML = roots.map((root) => {
       const task = state.scanTasks.find((entry) => entry.path === root.path);
       const running = task && ["queued", "running"].includes(task.status);
@@ -431,8 +559,10 @@
       const pct = task && task.total ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
       const discovered = task ? (task.discovered || 0) : 0;
       const stageText = task && task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
+      const currentName = task && task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
+      const discoveredText = task && task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
       const status = task
-        ? (task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""} · 已发现 ${discovered}` : task.status === "done" ? "完成" : task.status === "cancelled" ? "已中断" : task.status)
+        ? (task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}` : task.status === "done" ? "完成" : task.status === "cancelled" ? "已中断" : task.status)
         : "未开始";
       return `<div class="scan-root-choice ${collapsed ? "collapsed" : ""}" data-root-card="${esc(root.path)}">
         <div class="scan-root-main">
@@ -453,15 +583,13 @@
         </div>
         <div class="scan-root-actions">
           <label class="check"><input type="checkbox" data-scan-fast="${esc(root.path)}" ${state.scanFastRoots.has(root.path) ? "checked" : ""} ${running ? "disabled" : ""}> <span>快速</span></label>
-          <button class="btn tiny primary" data-root-start="auto" data-root="${esc(root.path)}" ${running ? "disabled" : ""}>开始整理</button>
+          <button class="btn tiny primary" data-root-start="auto" data-root="${esc(root.path)}" ${running ? "disabled" : ""}>整理</button>
           <button class="btn tiny ghost" data-root-start="scan" data-root="${esc(root.path)}" ${running ? "disabled" : ""}>仅扫描</button>
-          ${task && ["error", "cancelled"].includes(task.status) && (task.total || task.done || task.discovered || (task.partialItems || []).length)
-            ? `<button class="btn tiny primary" data-root-resume="${esc(root.path)}">续跑</button>`
-            : `<button class="btn tiny ghost" data-root-pause="${task ? esc(task.jobId) : ""}" data-paused="${task && task.paused ? "1" : "0"}" ${running ? "" : "disabled"}>${task && task.paused ? "继续" : "暂停"}</button>`}
+          <button class="btn tiny ghost" data-root-pause="${task ? esc(task.jobId) : ""}" data-paused="${task && task.paused ? "1" : "0"}" ${running ? "" : "disabled"}>${task && task.paused ? "继续" : "暂停"}</button>
           <button class="btn tiny danger" data-root-cancel="${task ? esc(task.jobId) : ""}" ${running ? "" : "disabled"}>中断</button>
-          <span class="scan-root-status">${esc(status)}</span>
+          <span class="scan-root-status" title="${esc(task && task.currentFile ? task.currentFile : status)}">${esc(status)}</span>
         </div>
-        ${task ? `<div class="root-progress"><div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `${task.done || 0}/${task.total}` : `已发现 ${discovered} 个视频`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
+        ${task ? `<div class="root-progress"><div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
         <div class="probe-alert ${task && task.alert ? "" : "hidden"}">${esc(task && task.alert || "")}</div>
         ${collapsed ? "" : rootControlsHtml(root.path)}
         <div class="root-results ${collapsed ? "hidden" : ""}" data-root-results="${esc(root.path)}"></div>
@@ -509,12 +637,6 @@
     $("#btn-path-cancel").addEventListener("click", () => $("#path-picker-modal").close());
     $("#btn-path-confirm").addEventListener("click", () => confirmPathPicker().catch((error) => toast(error.message, true)));
     $("#scan-roots").addEventListener("click", (event) => {
-      const resumeButton = event.target.closest("[data-root-resume]");
-      if (resumeButton) {
-        const task = state.scanTasks.find((entry) => entry.path === resumeButton.dataset.rootResume);
-        startRootScan(resumeButton.dataset.rootResume, !!(task && task.auto)).catch((error) => toast(error.message, true));
-        return;
-      }
       const pauseButton = event.target.closest("[data-root-pause]");
       if (pauseButton) {
         const paused = pauseButton.dataset.paused === "1";
@@ -525,6 +647,11 @@
       }
       const cancelButton = event.target.closest("[data-root-cancel]");
       if (cancelButton) {
+        const task = state.scanTasks.find((entry) => entry.jobId === cancelButton.dataset.rootCancel);
+        if (task) {
+          state.forceRescan.add(task.path);
+          saveScanConfig();
+        }
         cancelButton.disabled = true;
         cancelButton.textContent = "中断中…";
         api(`/api/jobs/${cancelButton.dataset.rootCancel}/cancel`, { method: "POST", body: {} })
@@ -548,10 +675,15 @@
       const pageButton = event.target.closest("[data-scan-page]");
       if (pageButton) {
         const root = pageButton.dataset.scanPage;
-        const key = `${root}|${pageButton.dataset.scanTabPage || state.scanTabsByRoot.get(root) || "normal"}|${pageButton.dataset.scanMediaPage || state.scanMediaByRoot.get(root) || "movie"}`;
+        const key = `${root}|${pageButton.dataset.scanTabPage || state.scanTabsByRoot.get(root) || "scanning"}|${pageButton.dataset.scanCategoryPage || state.scanCategoryByRoot.get(root) || "movie"}`;
         const current = state.scanPages.get(key) || 0;
         state.scanPages.set(key, current + Number(pageButton.dataset.delta || 0));
         renderItems();
+        return;
+      }
+      const selectButton = event.target.closest("[data-root-select]");
+      if (selectButton) {
+        selectVisibleGroups(selectButton.dataset.rootSelect);
         return;
       }
       const exportButton = event.target.closest("[data-root-export]");
@@ -599,12 +731,6 @@
         else state.scanFastRoots.delete(fast.dataset.scanFast);
         return;
       }
-      const input = event.target.closest("[data-scan-root]");
-      if (input) {
-        if (input.checked) state.scanRoots.add(input.dataset.scanRoot);
-        else state.scanRoots.delete(input.dataset.scanRoot);
-        return;
-      }
       const statusFilter = event.target.closest("[data-scan-status-filter]");
       if (statusFilter) {
         state.scanStatusFilters.set(statusFilter.dataset.scanStatusFilter, statusFilter.value);
@@ -632,24 +758,15 @@
         setTimeout(() => renderScan(false), 50);
       }
     });
-    $("#check-all").addEventListener("change", (event) => {
-      visibleItems().forEach((item) => {
-        if (event.target.checked) state.selected.add(item.path);
-        else state.selected.delete(item.path);
-      });
-      renderItems();
-    });
-    $("#btn-export-failures").addEventListener("click", () => downloadFailureReport());
     $("#btn-failure-close").addEventListener("click", () => $("#failure-modal").close());
     $("#btn-failure-download").addEventListener("click", () => downloadFailureReport(state.failureReportItems));
-    $("#btn-select-all").addEventListener("click", () => {
-      const visible = visibleItems();
-      const all = visible.every((item) => state.selected.has(item.path));
-      visible.forEach((item) => all ? state.selected.delete(item.path) : state.selected.add(item.path));
+    $("#btn-plan").addEventListener("click", () => buildPlan());
+    $("#selection-plan").addEventListener("click", () => buildPlan());
+    $("#selection-clear").addEventListener("click", () => {
+      state.selected.clear();
       renderItems();
+      updateSelection();
     });
-    $("#item-filter").addEventListener("input", renderItems);
-    $("#only-review").addEventListener("change", renderItems);
     $("#scan-roots").addEventListener("click", (event) => {
       const copyNode = event.target.closest("[data-copy]");
       if (copyNode) {
@@ -663,15 +780,15 @@
         const rootPath = statusTab.dataset.rootStatusTab;
         state.scanTabsByRoot.set(rootPath, statusTab.dataset.value);
         state.scanPages.clear();
-        renderItems();
+        renderStatus();
         return;
       }
-      const mediaTab = event.target.closest("[data-root-media-tab]");
-      if (mediaTab) {
-        const rootPath = mediaTab.dataset.rootMediaTab;
-        state.scanMediaByRoot.set(rootPath, mediaTab.dataset.value);
+      const categoryTab = event.target.closest("[data-root-category-tab]");
+      if (categoryTab) {
+        const rootPath = categoryTab.dataset.rootCategoryTab;
+        state.scanCategoryByRoot.set(rootPath, categoryTab.dataset.value);
         state.scanPages.clear();
-        renderItems();
+        renderStatus();
         return;
       }
       const searchMode = event.target.closest("[data-root-search-mode]");
@@ -679,7 +796,7 @@
         const rootPath = searchMode.dataset.rootSearchMode;
         state.scanSearchModeByRoot.set(rootPath, searchMode.dataset.value);
         state.scanPages.clear();
-        renderItems();
+        renderStatus();
         return;
       }
       const expandButton = event.target.closest("[data-root-expand]");
@@ -688,7 +805,7 @@
         const current = state.expandAllByRoot.get(rootPath) || "";
         const collapse = current === "open" || (!current && !anyGroupsCollapsed(rootPath));
         state.expandAllByRoot.set(rootPath, collapse ? "closed" : "open");
-        renderItems();
+        renderStatus();
         return;
       }
       const rootToggle = event.target.closest("[data-root-toggle]");
@@ -745,6 +862,12 @@
             return;
           }
           if (groupAction.dataset.groupAction === "plan") {
+            const activeScan = state.scanTasks.find((entry) =>
+              entry.path === first.rootPath && ["queued", "running"].includes(entry.status));
+            if (activeScan) {
+              toast("该媒体库正在扫描，请等扫描完成后再整理", true);
+              return;
+            }
             const failures = group.flatMap((item) => {
               const missing = requiredMissing(item);
               return missing.length ? [{ item, missing }] : [];
@@ -755,7 +878,8 @@
             }
             state.selected = new Set(group.map((item) => item.path));
             renderItems();
-            buildPlan();
+            updateSelection();
+            previewGroupPlan(group);
             return;
           }
           state.matchGroupPaths = group.map((item) => item.path);
@@ -816,42 +940,31 @@
     });
   }
 
-  function setProgress(done, total, message) {
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    if ($("#scan-bar")) $("#scan-bar").style.width = pct + "%";
-    if ($("#scan-progress-pct")) $("#scan-progress-pct").textContent = pct + "%";
-    if ($("#scan-progress-text")) $("#scan-progress-text").textContent = message || "";
-  }
-
-  function renderScanLog() {
-    const lines = state.scanTasks.flatMap((task) =>
-      (task.logs || []).map((line) => `${task.name} · ${line}`)
-    ).slice(-160).reverse();
-    state.scanLogText = lines.join("\n");
-    if ($("#btn-scan-log")) $("#btn-scan-log").classList.toggle("hidden", !state.scanLogText);
-  }
-
   async function removeScanRoot(path) {
-    if (!(await confirmDialog(`从扫描列表删除媒体库？\n${path}\n\n不会删除云盘文件。`, { title: "移除媒体库", okText: "移除", danger: true }))) return;
+    const active = state.scanTasks.find((task) => task.path === path && ["queued", "running"].includes(task.status));
+    if (active) {
+      toast("该媒体库正在扫描，请先中断再删除", true);
+      return;
+    }
+    if (!(await confirmDialog(`从扫描列表删除媒体库？\n${path}\n\n不会删除云盘文件；该媒体库的扫描任务、旧结果和探测缓存会一并清理。`, { title: "移除媒体库", okText: "移除", danger: true }))) return;
     try {
       const current = await api("/api/settings");
       state.scanTargets.delete(path);
+      state.scanModes.delete(path);
+      state.scanFastRoots.delete(path);
+      state.forceRescan.delete(path);
       const roots = (current.roots || []).filter((root) => root.path !== path);
       const data = await api("/api/settings", { method: "PUT", body: { roots } });
       state.settings = data.settings;
-      state.scanRoots.delete(path);
-      state.scanModes.delete(path);
+      clearRootScanState(path);
+      saveScanConfig();
       await loadStatus();
       renderStatus();
-      toast("媒体库已从扫描列表移除");
+      if (state.scanTasks.some((task) => ["queued", "running"].includes(task.status))) pollTasks();
+      toast("媒体库已移除，扫描任务和探测缓存已清理");
     } catch (error) {
       toast(error.message, true);
     }
-  }
-
-  function selectedScanRoots() {
-    if (!state.status) return [];
-    return (state.status.roots || []).filter((root) => state.scanRoots.has(root.path));
   }
 
   function renderScanTasks() {
@@ -874,12 +987,46 @@
     }).join("");
   }
 
+  function clearRootScanState(rootPath) {
+    clearTimeout(state.pollTimer);
+    state.scanEpoch += 1;
+    state.scanTasks = state.scanTasks.filter((task) => task.path !== rootPath);
+    const removed = new Set(
+      state.items.filter((item) => item.rootPath === rootPath).map((item) => item.path)
+    );
+    state.items = state.items.filter((item) => item.rootPath !== rootPath);
+    for (const path of removed) {
+      state.selected.delete(path);
+      state.overrides.delete(path);
+      state.reprobePaths.delete(path);
+    }
+    for (const key of Object.keys(state.autoStates)) {
+      if (key === rootPath || key.startsWith(rootPath + "/")) delete state.autoStates[key];
+    }
+    for (const path of Array.from(state.appliedPaths)) {
+      if (path === rootPath || path.startsWith(rootPath + "/")) state.appliedPaths.delete(path);
+    }
+    for (const key of Array.from(state.scanPages.keys())) {
+      if (key.startsWith(rootPath + "|")) state.scanPages.delete(key);
+    }
+    state.scanStatusFilters.delete(rootPath);
+    state.scanSearchByRoot.delete(rootPath);
+    state.scanSearchModeByRoot.delete(rootPath);
+    state.expandAllByRoot.delete(rootPath);
+    state.scanTabsByRoot.delete(rootPath);
+    state.scanCategoryByRoot.delete(rootPath);
+    state.groups.clear();
+    state.autoStats = null;
+  }
+
   async function startRootScan(path, autoOrganize, schedulePoll = true, skipConfirm = false) {
     const root = (state.status && state.status.roots || []).find((entry) => entry.path === path);
     if (!root) return toast("媒体库不存在", true);
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
     const limit = (state.status && state.status.settings && state.status.settings.max_parallel_scans) || 5;
     if (active.length >= limit) return toast(`最多同时执行 ${limit} 组，请等待已有任务完成`, true);
+    if (!active.length) state.scanSession += 1;
+    const session = state.scanSession;
     const existing = state.scanTasks.find((task) => task.path === path);
     if (existing && ["queued", "running"].includes(existing.status)) return toast("该媒体库正在扫描", true);
     const mode = state.scanModes.get(path) || "organize";
@@ -887,16 +1034,22 @@
     if (autoOrganize && mode === "organize" && !state.scanTargets.get(path)) {
       return toast(`请先为 ${root.name} 选择目录整理目标`, true);
     }
-    if (autoOrganize && !skipConfirm && !(await confirmDialog(`将扫描 ${root.name} 并按每部电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "开始自动整理？", okText: "开始整理" }))) return;
+    if (autoOrganize && !skipConfirm && !(await confirmDialog(`将扫描 ${root.name} 并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "开始整理？", okText: "整理" }))) return;
     const fast = state.scanFastRoots.has(path);
+    const refresh = state.forceRescan.has(path);
+    clearRootScanState(path);
+    renderStatus();
     const data = await api("/api/scan", {
       method: "POST",
-      body: { root: path, fast, mode, auto_organize: autoOrganize, target_root: state.scanTargets.get(path) || null },
+      body: { root: path, fast, mode, auto_organize: autoOrganize, target_root: state.scanTargets.get(path) || null, refresh },
     });
+    state.forceRescan.delete(path);
+    saveScanConfig();
     const task = {
       jobId: data.job_id, name: root.name, path, mode, auto: autoOrganize,
       targetRoot: state.scanTargets.get(path) || "",
       status: "queued", done: 0, total: 0, error: "", message: "", logs: [],
+      session,
     };
     state.scanTasks = state.scanTasks.filter((entry) => entry.path !== path).concat(task);
     state.scanRunning = true;
@@ -915,7 +1068,7 @@
     if (autoOrganize) {
       const missing = candidates.find((root) => (state.scanModes.get(root.path) || "organize") === "organize" && !state.scanTargets.get(root.path));
       if (missing) return toast(`请先为 ${missing.name} 选择目录整理目标`, true);
-      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "全部开始整理？", okText: "全部开始" }))) return;
+      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "全部整理？", okText: "全部整理" }))) return;
     }
     const batch = candidates.slice(0, slots);
     for (const root of batch) {
@@ -928,74 +1081,15 @@
   async function cancelAllRoots() {
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status) && task.jobId);
     if (!active.length) return toast("没有运行中的任务");
+    for (const task of active) state.forceRescan.add(task.path);
+    saveScanConfig();
     await Promise.all(active.map((task) => api(`/api/jobs/${task.jobId}/cancel`, { method: "POST", body: {} }).catch(() => null)));
     toast("已请求中断全部任务");
     pollTasks();
   }
 
-  async function startScan(autoOrganize = true) {
-    const roots = selectedScanRoots();
-    if (!roots.length) { toast("至少选择一个媒体库", true); return; }
-    if (autoOrganize) {
-      for (const root of roots) {
-        const mode = state.scanModes.get(root.path) || "organize";
-        if (mode === "organize" && !state.scanTargets.get(root.path)) {
-          toast(`请先为 ${root.name} 选择目录整理目标`, true);
-          return;
-        }
-      }
-    }
-    if (autoOrganize && !(await confirmDialog("将扫描并按每部电影/电视剧自动整理；信息不完整的分组会跳过。", { title: "开始自动整理？", okText: "开始整理" }))) return;
-    clearTimeout(state.pollTimer);
-    state.items = [];
-    state.scan = null;
-    state.selected.clear();
-    state.overrides.clear();
-    state.appliedPaths.clear();
-    state.autoStates = {};
-    state.autoStats = null;
-    state.scanPages = new Map();
-    state.scanStatusFilters.clear();
-    state.expandAllMode = null;
-    state.scanTabsByRoot.clear();
-    state.scanMediaByRoot.clear();
-    state.scanSearchByRoot.clear();
-    state.scanSearchModeByRoot.clear();
-    state.expandAllByRoot.clear();
-    state.scanTasks = [];
-    state.scanLogText = "";
-    $("#btn-scan-log").classList.add("hidden");
-    $("#scan-results-card").classList.add("hidden");
-    $("#scan-progress").classList.remove("hidden");
-    setProgress(0, 0, "正在创建扫描任务…");
-    state.scanRunning = true;
-    const button = $("#btn-scan");
-    setBusy(button, true, "扫描中…");
-    try {
-      const created = await Promise.all(roots.map(async (root) => {
-        const mode = state.scanModes.get(root.path) || "organize";
-        const data = await api("/api/scan", {
-          method: "POST",
-          body: { root: root.path, fast: $("#scan-fast").checked, mode, auto_organize: autoOrganize, target_root: state.scanTargets.get(root.path) || null },
-        });
-        return {
-          jobId: data.job_id, name: root.name, path: root.path, mode,
-          status: "queued", done: 0, total: 0, error: "",
-        };
-      }));
-      state.scanTasks = created;
-      state.jobId = created[0] ? created[0].jobId : null;
-      renderScanTasks();
-      pollTasks();
-    } catch (error) {
-      state.scanRunning = false;
-      setBusy(button, false);
-      $("#scan-progress").classList.add("hidden");
-      toast(error.message, true);
-    }
-  }
-
   async function pollTasks() {
+    const epoch = state.scanEpoch;
     const running = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
     let partialChanged = false;
     try {
@@ -1010,6 +1104,7 @@
         task.error = job.error || "";
         task.message = job.message || "";
         task.logs = job.logs || [];
+        task.currentFile = job.current_file || "";
         if (job.status === "queued" || job.status === "running") {
           const since = task.partialCount || 0;
           const partial = await api(`/api/jobs/${task.jobId}/partial?since=${since}`);
@@ -1023,13 +1118,12 @@
           if (fresh.length || JSON.stringify(task.autoStates) !== previousStates) partialChanged = true;
         }
       }));
+      if (epoch !== state.scanEpoch) return;
       const done = state.scanTasks.filter((task) => task.status === "done");
       const terminal = state.scanTasks.every((task) => ["done", "error", "cancelled"].includes(task.status));
       const total = state.scanTasks.reduce((sum, task) => sum + (task.total || 0), 0);
       const current = state.scanTasks.reduce((sum, task) => sum + (task.done || 0), 0);
-      setProgress(current, total, `扫描 ${done.length}/${state.scanTasks.length} 个媒体库`);
       renderScanTasks();
-      renderScanLog();
       if (!terminal) {
         const partialItems = [];
         const seenPartial = new Set();
@@ -1068,7 +1162,6 @@
             return;
           }
           state.items = partialItems;
-          state.scan = { root: "扫描中", items: partialItems, stats };
           const active = document.activeElement;
           if (active && active.closest("[data-root-results]") && ["SELECT", "INPUT", "TEXTAREA"].includes(active.tagName)) {
             state.pendingScanRender = true;
@@ -1083,6 +1176,7 @@
         return;
       }
       const payloads = await Promise.all(done.map((task) => api(`/api/jobs/${task.jobId}/result`)));
+      if (epoch !== state.scanEpoch) return;
       const items = [];
       const seen = new Set();
       const stats = {
@@ -1115,6 +1209,7 @@
         if (task.status === "done") continue;
         try {
           const partial = await api(`/api/jobs/${task.jobId}/partial`);
+          if (epoch !== state.scanEpoch) return;
           for (const item of partial.items || []) {
             if (seen.has(item.path)) continue;
             seen.add(item.path);
@@ -1129,12 +1224,11 @@
           task.scanStage = partial.scan_stage || "";
         } catch (_) {}
       }
-      state.scan = {
-        root: state.scanTasks.map((task) => task.name).join(" + "),
-        items,
-        stats,
-      };
-      const auto = state.scanTasks.reduce((acc, task) => {
+      const currentTasks = state.scanTasks.filter((task) => (task.session || 0) === state.scanSession);
+      const currentItems = currentTasks.length
+        ? items.filter((item) => currentTasks.some((task) => task.path === item.rootPath))
+        : items;
+      const auto = currentTasks.reduce((acc, task) => {
         const value = (task.result && task.result.auto) || {};
         acc.groups += value.groups || 0; acc.ok += value.ok || 0;
         acc.skipped += value.skipped || 0; acc.failed += value.failed || 0;
@@ -1144,25 +1238,26 @@
       state.autoStats = auto;
       state.items = items.filter((item) => !state.appliedPaths.has(item.path));
       state.selected.clear();
-      setProgress(items.length, items.length, "扫描完成");
-      if ($("#scan-progress")) $("#scan-progress").classList.add("hidden");
+      for (const task of state.scanTasks) {
+        if (state.scanTabsByRoot.get(task.path) !== "scanning") continue;
+        const counts = rootScanCounts(task.path);
+        state.scanTabsByRoot.set(task.path, counts.pending ? "pending" : "done");
+      }
       state.scanRunning = false;
-      if ($("#btn-scan")) setBusy($("#btn-scan"), false);
       renderScan(true);
       loadStatus().catch(() => {});
       if (state.autoStats && state.autoStats.groups) {
         toast(`自动整理：成功 ${state.autoStats.ok} 组，跳过 ${state.autoStats.skipped + state.autoStats.failed} 组，改名 ${state.autoStats.renamed} 项，清理空目录 ${state.autoStats.cleaned}`);
       }
-      if (state.autoStats && state.autoStats.groups && failureItems(state.items).length) {
-        showFailureModal(state.items);
+      if (state.autoStats && state.autoStats.groups && failureItems(currentItems).length) {
+        showFailureModal(currentItems);
       }
-      if (state.scanTasks.some((task) => task.status !== "done")) {
+      if (currentTasks.some((task) => task.status !== "done")) {
         toast("部分媒体库扫描失败，请查看任务列表", true);
       }
     } catch (error) {
+      if (epoch !== state.scanEpoch) return;
       state.scanRunning = false;
-      if ($("#btn-scan")) setBusy($("#btn-scan"), false);
-      if ($("#scan-progress")) $("#scan-progress").classList.add("hidden");
       toast(error.message, true);
     }
   }
@@ -1175,13 +1270,15 @@
       const pct = task.total ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
       const discovered = task.discovered || 0;
       const stageText = task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
-      const status = task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""} · 已发现 ${discovered}` : task.status === "done" ? "完成" : task.status;
+      const currentName = task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
+      const discoveredText = task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
+      const status = task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}` : task.status === "done" ? "完成" : task.status;
       const statusNode = card.querySelector(".scan-root-status");
       if (statusNode) statusNode.textContent = status;
       const bar = card.querySelector(".root-progress .progress-bar");
       if (bar) bar.style.width = `${pct}%`;
       const meta = card.querySelector(".root-progress .progress-meta");
-      if (meta) meta.innerHTML = `<span>${task.total ? `${task.done || 0}/${task.total}` : `已发现 ${discovered} 个视频`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span>`;
+      if (meta) meta.innerHTML = `<span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span>`;
       const alert = card.querySelector(".probe-alert");
       if (alert) {
         alert.textContent = task.alert || "";
@@ -1195,20 +1292,23 @@
     else renderItems();
   }
 
-  function visibleItems() {
-    const keyword = ($("#item-filter") ? $("#item-filter").value.trim().toLowerCase() : "");
-    const onlyReview = !!($("#only-review") && $("#only-review").checked);
-    return state.items.filter((item) => {
-      if (onlyReview && item.match) return false;
-      if (!keyword) return true;
-      const haystack = [
-        item.name, item.path, item.proposed,
-        item.release && item.release.title,
-        item.match && item.match.title,
-        item.media && item.media.video && item.media.video.hdr && item.media.video.hdr.label,
-      ].join(" ").toLowerCase();
-      return haystack.includes(keyword);
+  function visibleGroupItems(rootPath = "") {
+    const items = [];
+    document.querySelectorAll(".media-group-head[data-group-id]").forEach((head) => {
+      if (rootPath && head.dataset.root !== rootPath) return;
+      const group = state.groups.get(head.dataset.groupId) || [];
+      for (const item of group) {
+        if (!itemOrganized(item)) items.push(item);
+      }
     });
+    return items;
+  }
+
+  function selectVisibleGroups(rootPath) {
+    const items = visibleGroupItems(rootPath);
+    const all = items.length > 0 && items.every((item) => state.selected.has(item.path));
+    items.forEach((item) => all ? state.selected.delete(item.path) : state.selected.add(item.path));
+    renderItems();
   }
 
   function requiredMissing(item) {
@@ -1290,31 +1390,81 @@
     $("#failure-modal").showModal();
   }
 
-  function validateGroups(paths) {
-    const selectedKeys = new Set();
-    for (const path of paths) {
-      const item = state.items.find((row) => row.path === path);
-      if (!item) continue;
-      selectedKeys.add(`dir:${dirname(item.path)}`);
-    }
-    const failures = [];
-    // A show/movie is validated as a whole; one bad episode blocks the group.
-    for (const item of state.items) {
-      const key = `dir:${dirname(item.path)}`;
-      if (!selectedKeys.has(key)) continue;
-      const missing = requiredMissing(item);
-      if (missing.length) failures.push({ item, missing });
-    }
-    return failures;
-  }
-
-  // Only statuses that need a human decision belong in the pending tab.
-  // Queued/organizing groups are already handled by the confirmation worker.
-  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error"]);
-
   function groupMediaType(group) {
     const first = group[0] || {};
     return (first.match && first.match.media_type) || (first.release && first.release.media_type) || "movie";
+  }
+
+  const CATEGORY_TABS = [
+    { value: "movie", label: "电影" },
+    { value: "tv", label: "电视剧" },
+    { value: "anime", label: "动漫" },
+    { value: "variety", label: "综艺" },
+    { value: "documentary", label: "纪录片" },
+  ];
+  const CATEGORY_LABELS = Object.fromEntries(CATEGORY_TABS.map((item) => [item.value, item.label]));
+  const DONE_STATUSES = new Set(["done", "skipped"]);
+  const ACTIVE_STATUSES = new Set(["queued", "organizing"]);
+
+  function categoryLabel(value) {
+    return CATEGORY_LABELS[value] || "电影";
+  }
+
+  // Keep this aligned with renamer._category_parts (top-level only).
+  function groupCategory(group) {
+    const rep = group.find((item) => item.match) || group[0] || {};
+    const match = rep.match || {};
+    const release = rep.release || {};
+    const mediaType = match.media_type || release.media_type || "movie";
+    const ids = new Set((match.genre_ids || []).map((value) => Number(value)));
+    const genres = (match.genres || []).join(" ").toLowerCase();
+    const keywords = (match.keywords || []).join(" ").toLowerCase();
+    const showType = String(match.show_type || "").toLowerCase();
+    const documentary = ids.has(99) || /纪录|documentary/.test(genres) || showType === "documentary";
+    const animation = !documentary && (ids.has(16) || /动画|animation|anime/.test(genres));
+    const variety = !animation && !documentary && (
+      ids.has(10764)
+      || ids.has(10767)
+      || /真人秀|脱口秀|综艺|reality|talk|variety/.test(genres)
+      || ["reality", "talk show", "variety"].includes(showType)
+      || (
+        showType === "scripted"
+        && (ids.has(35) || /喜剧|comedy/.test(genres))
+        && (ids.has(10763) || /新闻|news/.test(genres))
+      )
+      || (
+        /stand-up comedy/.test(keywords)
+        && (ids.has(35) || /喜剧|comedy/.test(genres))
+      )
+    );
+    if (documentary) return "documentary";
+    if (animation) return "anime";
+    if (variety) return "variety";
+    return mediaType === "tv" ? "tv" : "movie";
+  }
+
+  const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error"]);
+
+  function groupStatusBucket(group, running) {
+    if (groupOrganized(group)) return "done";
+    const status = groupStatusFor(group);
+    if (DONE_STATUSES.has(status)) return "done";
+    // A recognized/matched group has already passed recognition; only `probing`
+    // means the group is still incomplete.  Scan-only completed groups belong in
+    // 待处理 so they can be organized, not in 扫描识别中.
+    if (status === "recognized" || status === "matched") return "pending";
+    if (running && !PENDING_STATUSES.has(status) && !ACTIVE_STATUSES.has(status)) return "scanning";
+    return "pending";
+  }
+
+  function itemOrganized(item) {
+    return !!item && (!!item.organized || DONE_STATUSES.has(item.autoStatus || ""));
+  }
+
+  function groupOrganized(group) {
+    const first = group[0] || {};
+    const auto = state.autoStates[dirname(first.path || "")];
+    return (group.length > 0 && group.every(itemOrganized)) || DONE_STATUSES.has((auto && auto.status) || "");
   }
 
   function groupTitleFor(group) {
@@ -1368,7 +1518,7 @@
   }
 
   function renderItems() {
-    const items = visibleItems();
+    const items = state.items;
     state.groups = new Map();
     let index = 0;
     const containers = $$("[data-root-results]");
@@ -1379,8 +1529,6 @@
         container.innerHTML = `<div class="empty root-empty">暂无扫描结果</div>`;
         continue;
       }
-      const matched = rootItems.filter((item) => item.match).length;
-      const failed = rootItems.length - matched;
       const grouped = new Map();
       for (const item of rootItems) {
         const key = item.match && item.match.tmdb_id
@@ -1402,13 +1550,13 @@
         if (sort === "name") return a.name.localeCompare(b.name, "zh");
         return b.time - a.time || a.name.localeCompare(b.name, "zh");
       });
-      const tab = state.scanTabsByRoot.get(rootPath) || "normal";
-      const mediaTab = state.scanMediaByRoot.get(rootPath) || "movie";
+      const counts = rootScanCounts(rootPath);
+      const tab = counts.tab;
+      const category = counts.category;
       const searchedEntries = entries.filter(({ group }) => groupMatchesSearch(group, rootPath));
       const tabEntries = searchedEntries.filter(({ group }) => {
-        if ((groupMediaType(group) === "tv") !== (mediaTab === "tv")) return false;
-        const pending = PENDING_STATUSES.has(groupStatusFor(group));
-        return tab === "pending" ? pending : !pending;
+        if (category !== "all" && groupCategory(group) !== category) return false;
+        return groupStatusBucket(group, counts.running) === tab;
       });
       const statusFilter = state.scanStatusFilters.get(rootPath) || "all";
       const filteredEntries = statusFilter === "all" ? tabEntries : tabEntries.filter(({ group }) => {
@@ -1419,9 +1567,12 @@
         if (statusFilter === "review") return group.some((item) => !item.match);
         return false;
       });
+      const viewItems = filteredEntries.flatMap(({ group }) => group);
+      const viewMatched = viewItems.filter((item) => !!item.match).length;
+      const viewFailed = viewItems.length - viewMatched;
       const pageSize = 10;
       const totalPages = Math.max(1, Math.ceil(filteredEntries.length / pageSize));
-      const pageKey = `${rootPath}|${tab}|${mediaTab}`;
+      const pageKey = `${rootPath}|${tab}|${category}`;
       let page = state.scanPages.get(pageKey) || 0;
       page = Math.max(0, Math.min(page, totalPages - 1));
       state.scanPages.set(pageKey, page);
@@ -1434,21 +1585,23 @@
       }
       if (!rows) rows = `<tbody><tr><td colspan="8"><div class="empty">没有符合筛选条件的分组</div></td></tr></tbody>`;
       const pager = filteredEntries.length ? `<div class="pager">
-        <button class="btn tiny ghost" data-scan-page="${esc(rootPath)}" data-scan-tab-page="${tab}" data-scan-media-page="${mediaTab}" data-delta="-1" ${page === 0 ? "disabled" : ""}>上一页</button>
+        <button class="btn tiny ghost" data-scan-page="${esc(rootPath)}" data-scan-tab-page="${tab}" data-scan-category-page="${category}" data-delta="-1" ${page === 0 ? "disabled" : ""}>上一页</button>
         <span>第 ${page + 1} / ${totalPages} 页 · 共 ${filteredEntries.length} 组</span>
-        <button class="btn tiny ghost" data-scan-page="${esc(rootPath)}" data-scan-tab-page="${tab}" data-scan-media-page="${mediaTab}" data-delta="1" ${page >= totalPages - 1 ? "disabled" : ""}>下一页</button>
+        <button class="btn tiny ghost" data-scan-page="${esc(rootPath)}" data-scan-tab-page="${tab}" data-scan-category-page="${category}" data-delta="1" ${page >= totalPages - 1 ? "disabled" : ""}>下一页</button>
       </div>` : "";
       container.innerHTML = `
         <div class="root-results-head">
           <div class="chips">
-            <span class="chip">共<strong>${rootItems.length}</strong></span>
-            <span class="chip ok">已匹配<strong>${matched}</strong></span>
-            ${failed ? `<span class="chip warn">未匹配<strong>${failed}</strong></span>` : ""}
+            <span class="chip">结果<strong>${viewItems.length}</strong> 个文件</span>
+            <span class="chip ok">已匹配<strong>${viewMatched}</strong> 个文件</span>
+            ${viewFailed ? `<span class="chip warn">未匹配<strong>${viewFailed}</strong> 个文件</span>` : ""}
           </div>
           <div class="inline-actions">
             <select data-scan-status-filter="${esc(rootPath)}" class="input short">
               <option value="all" ${statusFilter === "all" ? "selected" : ""}>全部状态</option>
               <option value="review" ${statusFilter === "review" ? "selected" : ""}>待确认</option>
+              <option value="probing" ${statusFilter === "probing" ? "selected" : ""}>探测中</option>
+              <option value="recognized" ${statusFilter === "recognized" ? "selected" : ""}>已识别</option>
               <option value="matched" ${statusFilter === "matched" ? "selected" : ""}>已匹配</option>
               <option value="queued" ${statusFilter === "queued" ? "selected" : ""}>已确认待整理</option>
               <option value="organizing" ${statusFilter === "organizing" ? "selected" : ""}>整理中</option>
@@ -1464,6 +1617,7 @@
               <option value="mtime_desc" ${sort === "mtime_desc" ? "selected" : ""}>修改时间倒序</option>
               <option value="name" ${sort === "name" ? "selected" : ""}>名称</option>
             </select>
+            <button class="btn tiny ghost" data-root-select="${esc(rootPath)}">全选本页</button>
             <button class="btn tiny ghost" data-root-export="${esc(rootPath)}">导出失败 TXT</button>
           </div>
         </div>
@@ -1565,7 +1719,8 @@
     const release = representative.release || {};
     const title = match?.title || (candidates[0] && candidates[0].title) || basename(groupPath) || "未命名";
     const year = match?.year || release.year || "";
-    const type = match?.media_type === "tv" ? "电视剧" : match?.media_type === "movie" ? "电影" : (release.media_type === "tv" ? "电视剧" : "电影");
+    const isTv = (match?.media_type || release.media_type || "movie") === "tv";
+    const type = categoryLabel(groupCategory(group));
     const missingFields = Array.from(new Set(group.flatMap((item) => requiredMissing(item))));
     const score = match ? (missingFields.length ? "字段缺失" : Math.round((match.score || 0) * 100) + "%") : "";
     const poster = match && match.poster_url
@@ -1590,15 +1745,22 @@
         ? `待确认 · ${esc(candidates[0].title || "")} 等 ${candidates.length} 个候选`
         : "未匹配 · 可手动搜索";
     // Movies stay expanded: one movie can have multiple versions/files.
-    const autoCollapsed = !!(type === "电视剧" && match && !missingFields.length && (match.score || 0) >= 0.999);
+    const autoCollapsed = !!(isTv && match && !missingFields.length && (match.score || 0) >= 0.999);
     const rootPath = representative.rootPath || "";
     const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
     const autoState = state.autoStates[dirname(representative.path)] || null;
+    const autoProgress = autoState
+      && (autoState.status === "probing" || autoState.status === "organizing")
+      && autoState.total
+      ? ` ${Math.min(autoState.done || 0, autoState.total)}/${autoState.total}`
+      : "";
+    const autoCurrent = autoState && autoState.current ? autoState.current : "";
+    const organized = groupOrganized(group);
 
     // Group seasons once: the header badge and the expanded body must agree.
     const seasons = new Map();
-    if (type === "电视剧") {
+    if (isTv) {
       for (const item of group) {
         const season = effectiveSeason(item);
         if (!seasons.has(season)) seasons.set(season, []);
@@ -1611,7 +1773,7 @@
     const orderedSeasons = Array.from(seasons.entries()).sort((a, b) => a[0] - b[0]);
     const namedSeasonCount = orderedSeasons.filter(([season]) => season >= 0).length;
     const hasUnknownSeason = orderedSeasons.some(([season]) => season < 0);
-    const seasonText = type === "电视剧"
+    const seasonText = isTv
       ? (namedSeasonCount
         ? `${namedSeasonCount} 季${hasUnknownSeason ? " + 未分季" : ""}`
         : "未分季")
@@ -1619,7 +1781,7 @@
     const countText = `${group.length} 个文件`;
     let fileRows = "";
     if (!collapsed) {
-      if (type === "电视剧") {
+      if (isTv) {
         for (const [season, seasonItems] of orderedSeasons) {
           const seasonId = `${id}:s${season}`;
           const rootExpand = state.expandAllByRoot.get(rootPath) || "";
@@ -1630,10 +1792,10 @@
           fileRows += `<tr class="season-head" data-season-id="${seasonId}" data-group-id="${id}" data-season="${season}">
             <td colspan="8">
               <button class="season-toggle" data-season-toggle="${seasonId}">${seasonCollapsed ? "▸" : "▾"} ${esc(label)}</button>
-              <input type="checkbox" data-season-select aria-label="选择 ${esc(label)}" class="season-check">
+              <input type="checkbox" data-season-select aria-label="选择 ${esc(label)}" class="season-check"${seasonItems.every(itemOrganized) ? " disabled" : ""}>
               <span class="badge group-file-count">${seasonItems.length} 个文件</span>
               <span class="season-actions">
-                <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}">匹配本季</button>
+                <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}"${seasonItems.every(itemOrganized) ? " disabled" : ""}>匹配本季</button>
                 <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}">信息</button>
               </span>
             </td>
@@ -1648,17 +1810,18 @@
       <td colspan="8">
         <div class="media-group-head-inner">
           <button class="group-collapse" data-group-toggle title="${collapsed ? "展开" : "收起"}">${collapsed ? "▸" : "▾"}</button>
-          <input type="checkbox" data-group-select aria-label="选择本组">
+          <input type="checkbox" data-group-select aria-label="选择本组"${organized ? " disabled" : ""}>
           ${poster}
           <div class="media-group-main">
             <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${seasonText ? `${esc(seasonText)} · ` : ""}${countText}</span></div>
             <div class="group-meta">${matchLine}</div>
             <div class="group-path copyable" data-copy="${esc(groupPath)}" data-copy-label="路径" title="点击复制路径">${esc(groupPath)}</div>
-            <div class="badge-row">${badges.join("")}${autoState ? `<span class="badge status ${esc(autoState.status)}">${statusText(autoState.status)}</span>` : (!representative.error ? "" : `<span class="badge err">探测异常</span>`)}</div>
+            <div class="badge-row">${badges.join("")}${autoState ? `<span class="badge status ${esc(autoState.status)}" title="${esc(autoCurrent)}">${statusText(autoState.status)}${esc(autoProgress)}</span>` : (!representative.error ? "" : `<span class="badge err">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
             ${group.some((item) => item.error) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
-            <button class="btn tiny ghost" data-group-action="match">${type === "电视剧" ? "整剧匹配" : "匹配"}</button>
+            <button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>
+            <button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>
             <button class="btn tiny ghost" data-group-action="media">信息</button>
           </div>
         </div>
@@ -1673,7 +1836,7 @@
     const oldDir = dirname(item.path);
     const newDir = item.proposed_folder || (newName ? oldDir : "");
     return `<tr class="group-file ${seasonFile ? "season-file" : ""}${alt ? " alt" : ""}" data-path="${esc(item.path)}">
-      <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}></td>
+      <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
       <td colspan="6">
         <div class="file-lines">
           <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}</div>
@@ -1686,130 +1849,33 @@
     </tr>`;
   }
 
-  function rowHtml(item) {
-    const media = item.media || {};
-    const video = media.video || {};
-    const hdr = video.hdr || {};
-    const best = (media.audios || [])[media.best_audio_index] || (media.audios || [])[0] || {};
-    const hasVividTrack = (media.audios || []).some((audio) => audio.audio_vivid);
-    const release = item.release || {};
-    const match = item.match;
-    const candidates = item.candidates || [];
-    const selected = state.selected.has(item.path);
-    const override = state.overrides.get(item.path);
-    const episode = release.episode ? `S${String(release.season || 1).padStart(2, "0")}E${String(release.episode).padStart(2, "0")}` : "";
-    const same = item.proposed === item.name;
-
-    const badges = [];
-    if (video.resolution) badges.push(`<span class="badge res">${esc(video.resolution)}</span>`);
-    if (video.codec_short || video.codec) badges.push(`<span class="badge codec">${esc(video.codec_short || video.codec)}</span>`);
-    if (sourceLabel(release)) badges.push(`<span class="badge src" title="片源，仅展示">${esc(sourceLabel(release))}</span>`);
-    if (hdr.display) badges.push(`<span class="badge ${hdr.dolby_vision ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
-    if (best.label) badges.push(`<span class="badge audio">${esc(best.label)}</span>`);
-    if (media.audio_vivid && !hasVividTrack) badges.push(`<span class="badge audio">Audio Vivid</span>`);
-    if (video.fps_text || video.fps) badges.push(`<span class="badge">${esc(fpsTag(video.fps_text || video.fps))}</span>`);
-    if (sourceLabel(release)) badges.push(`<span class="badge src" title="仅展示，不参与命名">${esc(sourceLabel(release))}</span>`);
-    if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
-    if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
-    if (item.error) badges.push(`<span class="badge err">!</span>`);
-
-    let tmdb;
-    if (match) {
-      tmdb = `<div class="tmdb-cell">
-        ${match.poster_url ? `<img class="tmdb-poster" loading="lazy" src="${esc(posterSrc(match.poster_url, "w92"))}" alt="">` : `<div class="tmdb-poster"></div>`}
-        <div><div class="tt">${esc(match.title || "—")}</div><div class="ty">${esc(match.media_type === "tv" ? "电视剧" : "电影")} · ${match.year || "—"} <span class="score">${Math.round((match.score || 0) * 100)}%</span></div></div>
-      </div>`;
-    } else if (candidates.length) {
-      tmdb = `<div class="tmdb-cell"><div><div class="tt">待确认</div><div class="ty">${esc(candidates[0].title || "")} 等 ${candidates.length} 个候选</div></div></div>`;
-    } else {
-      tmdb = `<div class="tmdb-cell"><div><div class="tt muted">未匹配</div><div class="ty">${override ? "已手动指定" : "可手动搜索"}</div></div></div>`;
-    }
-
-    return `<tr data-path="${esc(item.path)}">
-      <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}></td>
-      <td class="file-cell">
-        <div class="fn">${esc(item.name)}</div>
-        <div class="fp">${esc(dirname(item.path))}</div>
-        <div class="badge-row">${badges.join("")}</div>
-      </td>
-      <td class="ident">
-        <div class="t">${esc((override && override.title) || release.title || "—")}</div>
-        <div class="m">${release.year || "—"} ${episode ? " · " + episode : ""} ${release.group ? " · " + esc(release.group) : ""}</div>
-      </td>
-      <td class="col-media"><div class="ident"><div class="t">${esc(video.codec_short || video.codec || "—")} ${video.bit_depth ? video.bit_depth + "bit" : ""}</div><div class="m">${video.width || "?"}×${video.height || "?"} · ${best.codec_display || (media.audio_vivid ? "Audio Vivid" : "无音轨")}</div></div></td>
-      <td>${tmdb}</td>
-      <td class="col-new"><div class="new-name ${same ? "same" : ""}">${item.proposed ? esc(item.proposed) : `<span class="muted">需要 TMDB 匹配</span>`}</div></td>
-      <td class="col-act"><div class="row-actions">
-        <button class="btn ghost" data-action="match">匹配</button>
-        <button class="btn ghost" data-action="media">信息</button>
-      </div></td>
-    </tr>`;
-  }
-
   function updateSelection() {
+    const selectedItems = Array.from(state.selected)
+      .map((path) => state.items.find((row) => row.path === path))
+      .filter((item) => item && !itemOrganized(item));
+    const selectedPaths = selectedItems.map((item) => item.path);
+    const groupCount = selectedGroups(selectedPaths).length;
     const count = $("#selected-count");
-    if (count) count.textContent = state.selected.size;
-    const bytes = state.items.filter((item) => state.selected.has(item.path)).reduce((sum, item) => sum + (item.size || 0), 0);
+    if (count) count.textContent = selectedItems.length;
+    const bytes = selectedItems.reduce((sum, item) => sum + (item.size || 0), 0);
     const media = $("#selected-media");
-    if (media) media.textContent = state.selected.size ? `· ${fmtSize(bytes)}` : "";
+    if (media) media.textContent = selectedItems.length ? `· ${fmtSize(bytes)}` : "";
     const planButton = $("#btn-plan");
-    if (planButton) planButton.disabled = state.selected.size === 0 || state.scanRunning;
-    const visible = visibleItems();
-    const all = visible.length > 0 && visible.every((item) => state.selected.has(item.path));
-    $("#check-all").checked = all;
-  }
-
-  function renderMatchFailures() {
-    const failures = state.items.filter((item) => !item.match);
-    const box = $("#match-failures");
-    if (!box) return;
-    if (!failures.length) {
-      box.classList.add("hidden");
-      return;
+    if (planButton) {
+      planButton.disabled = selectedItems.length === 0 || state.scanRunning;
+      planButton.textContent = selectedItems.length ? `整理选中 (${selectedItems.length})` : "整理选中";
     }
-    box.classList.remove("hidden");
-    $("#match-fail-summary").textContent = `共 ${failures.length} 个文件`;
-    $("#match-failure-list").innerHTML = failures.slice(0, 100).map((item) => {
-      const reason = item.match_error || item.error || "没有 TMDB 匹配";
-      return `<div class="match-failure-row">
-        <div style="min-width:0">
-          <div class="mf-name">${esc(item.name)}</div>
-          <div class="mf-path">${esc(dirname(item.path))}</div>
-          <div class="mf-reason">${esc(reason)}</div>
-        </div>
-        <button class="btn tiny ghost" data-rematch-path="${esc(item.path)}">重新识别</button>
-      </div>`;
-    }).join("") + (failures.length > 100 ? `<div class="hint">仅显示前 100 个，另有 ${failures.length - 100} 个</div>` : "");
-  }
-
-  async function rematchAll() {
-    const failures = state.items.filter((item) => !item.match);
-    if (!failures.length) return;
-    const button = $("#btn-rematch-all");
-    setBusy(button, true, "识别中…");
-    try {
-      const data = await api("/api/rematch", {
-        method: "POST",
-        body: { paths: failures.map((item) => item.path) },
-      });
-      let ok = 0;
-      for (const result of data.results || []) {
-        const item = state.items.find((row) => row.path === result.path);
-        if (!item) continue;
-        item.match = result.match || null;
-        item.candidates = result.candidates || [];
-        item.match_error = result.match_error || "";
-        if (item.match) {
-          ok += 1;
-          state.overrides.delete(item.path);
-        }
+    const bar = $("#selection-bar");
+    if (bar) {
+      const show = state.tab === "scan" && selectedItems.length > 0;
+      bar.classList.toggle("hidden", !show);
+      document.body.classList.toggle("has-selection", show);
+      if (show) {
+        $("#selection-count").textContent = selectedItems.length;
+        $("#selection-groups").textContent = groupCount;
+        const barPlan = $("#selection-plan");
+        if (barPlan) barPlan.disabled = state.scanRunning;
       }
-      renderItems();
-      toast(`重新识别完成：成功 ${ok}，仍失败 ${failures.length - ok}`);
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      setBusy(button, false);
     }
   }
 
@@ -2058,7 +2124,7 @@
     }
   }
 
-  async function queueConfirmedGroup(paths) {
+  async function queueConfirmedGroup(paths, defer = false) {
     const first = state.items.find((row) => row.path === paths[0]);
     if (!first) return "noop";
     const task = state.scanTasks.find((entry) =>
@@ -2095,9 +2161,9 @@
 
     if (task && task.auto) {
       try {
-        await api(`/api/jobs/${task.jobId}/queue`, { method: "POST", body: { items } });
+        await api(`/api/jobs/${task.jobId}/queue`, { method: "POST", body: { items, defer } });
         mark("queued");
-        toast("已确认，加入整理队列");
+        toast(defer ? "已确认，等本组识别完成后整理" : "已确认，加入整理队列");
         return "queued";
       } catch (error) {
         // The scan may have just finished; fall through to a direct group apply.
@@ -2119,11 +2185,41 @@
       return "error";
     }
     mark("organizing");
+    const progressId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`).replace(/[^a-zA-Z0-9]/g, "");
+    let progressTimer = null;
+    const stopProgress = () => {
+      if (progressTimer) {
+        clearInterval(progressTimer);
+        progressTimer = null;
+      }
+    };
+    const pollProgress = async () => {
+      try {
+        const p = await api(`/api/apply-progress/${progressId}`);
+        if (p && p.status === "organizing") {
+          state.autoStates[groupKey] = {
+            status: "organizing",
+            done: p.done || 0,
+            total: p.total || paths.length,
+            current: p.current || "",
+          };
+          paths.forEach((path) => {
+            const row = state.items.find((entry) => entry.path === path);
+            if (row) row.autoStatus = "organizing";
+          });
+          renderItems();
+        }
+      } catch (_) {
+        // The apply may finish/clean up before the poll; ignore.
+      }
+    };
+    progressTimer = setInterval(pollProgress, 500);
     try {
       const data = await api("/api/groups/apply", {
         method: "POST",
-        body: { items, target_root: targetRoot || null },
+        body: { items, target_root: targetRoot || null, progress_id: progressId },
       });
+      stopProgress();
       if (!data.ok) {
         mark(data.reason === "incomplete" ? "incomplete" : "error");
         toast(data.reason === "incomplete" ? "信息不完整，请补全必要字段" : "整理未执行", true);
@@ -2131,17 +2227,27 @@
       }
       mark("done");
       const renamed = new Set((data.result?.results || []).filter((r) => r.result === "renamed").map((r) => r.source));
-      if (renamed.size) {
-        renamed.forEach((path) => state.overrides.delete(path));
-        state.items = state.items.filter((item) => !renamed.has(item.path));
-        renderItems();
-      }
+      renamed.forEach((path) => {
+        state.overrides.delete(path);
+        state.appliedPaths.add(path);
+        const row = state.items.find((item) => item.path === path);
+        if (row) {
+          row.organized = true;
+          row.autoStatus = "done";
+        }
+      });
+      state.autoStates[groupKey] = { status: "done", total: paths.length };
+      renderItems();
+      updateSelection();
       toast("已确认并完成整理");
       return "queued";
     } catch (error) {
+      stopProgress();
       mark("error");
       toast("整理失败：" + error.message, true);
       return "error";
+    } finally {
+      stopProgress();
     }
   }
 
@@ -2156,6 +2262,23 @@
     const type = $("#match-type").value;
     const year = $("#match-year").value;
     const manual = readManualFields();
+    const deferGroup = state.matchScope !== "file";
+    const scope = state.matchScope || (editedTargets.length > 1 ? "show" : "file");
+    const immediateGroupKey = dirname(editedTargets[0]);
+    state.matchGroupPaths = null;
+    state.matchScope = "file";
+    $("#match-modal").close();
+    if (state.selected.size === 0) {
+      for (const target of editedTargets) state.selected.add(target);
+    }
+    state.autoStates[immediateGroupKey] = { status: "queued", total: editedTargets.length };
+    editedTargets.forEach((target) => {
+      const row = state.items.find((entry) => entry.path === target);
+      if (row) row.autoStatus = "queued";
+    });
+    renderItems();
+    updateSelection();
+    toast("已保存，正在更新匹配并加入整理队列…");
     let queueResult = "noop";
     if (state.matchChoice) {
       let candidate = state.matchChoice;
@@ -2167,8 +2290,7 @@
           // Keep the search result; the plan endpoint will enrich again.
         }
       }
-      const targets = state.matchGroupPaths || [path];
-      const scope = state.matchScope || (targets.length > 1 ? "show" : "file");
+      const targets = editedTargets;
       const seasonScope = scope === "season";
       const showScope = scope === "show";
       for (const target of targets) {
@@ -2194,12 +2316,9 @@
         }
       }
       await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
-      queueResult = await queueConfirmedGroup(editedTargets);
-      state.matchGroupPaths = null;
     } else {
       const hasEdits = titleOverride || season !== "" || episode !== "" || year !== "" || Object.keys(manual).length;
       const targets = editedTargets;
-      const scope = state.matchScope || (targets.length > 1 ? "show" : "file");
       const seasonScope = scope === "season";
       const showScope = scope === "show";
       if (hasEdits) {
@@ -2223,14 +2342,8 @@
         targets.forEach((target) => state.overrides.delete(target));
       }
       await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
-      queueResult = await queueConfirmedGroup(editedTargets);
     }
-    state.matchGroupPaths = null;
-    state.matchScope = "file";
-    $("#match-modal").close();
-    if (state.selected.size === 0) {
-      for (const target of editedTargets) state.selected.add(target);
-    }
+    queueResult = await queueConfirmedGroup(editedTargets, deferGroup);
     renderItems();
     updateSelection();
     if (queueResult === "noop") toast("匹配已更新");
@@ -2263,115 +2376,119 @@
       const item = state.items.find((row) => row.path === path);
       if (!item) continue;
       const match = item.match || {};
-      const key = match.tmdb_id ? `tmdb:${match.tmdb_id}` : `dir:${dirname(item.path)}`;
+      const key = match.tmdb_id ? `tmdb:${match.tmdb_id}|${item.rootPath || ""}` : `dir:${dirname(item.path)}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(path);
     }
     return Array.from(groups.values());
   }
 
-  function setDirectProgress(done, total, text) {
-    const wrap = $("#direct-progress");
-    wrap.classList.remove("hidden");
-    const pct = total ? Math.round((done / total) * 100) : 0;
-    $("#direct-bar").style.width = `${pct}%`;
-    $("#direct-pct").textContent = `${pct}%`;
-    $("#direct-text").textContent = text;
+  function groupTargetRoot(groupItems) {
+    const first = groupItems[0] || {};
+    return (first.rootPath && state.scanTargets.get(first.rootPath)) || "";
+  }
+
+  function combinePlans(entries) {
+    if (entries.length === 1) return entries[0].plan;
+    const summary = { ok: 0, same: 0, conflict: 0, files: 0, sidecars: 0, folders: 0 };
+    for (const { plan } of entries) {
+      const value = plan.summary || {};
+      for (const key of Object.keys(summary)) summary[key] += Number(value[key] || 0);
+    }
+    const warnings = [...new Set(entries.flatMap(({ plan }) => plan.warnings || []))];
+    const ops = entries.flatMap(({ plan }) => plan.ops || []);
+    const modes = new Set(entries.map(({ plan }) => (plan.settings || {}).rename_mode).filter(Boolean));
+    return {
+      id: "multi",
+      settings: { rename_mode: modes.size === 1 ? [...modes][0] : "mixed" },
+      summary,
+      warnings,
+      ops,
+    };
+  }
+
+  async function previewPlans(groups) {
+    if (state.previewBusy) return;
+    const prepared = groups
+      .map((groupItems) => groupItems.filter((item) => item && !itemOrganized(item)))
+      .filter((groupItems) => groupItems.length);
+    if (!prepared.length) {
+      toast("选中的分组都已整理，无需重复整理");
+      return;
+    }
+    for (const groupItems of prepared) {
+      if (groupItems.some((item) => (item.mode || "inplace") === "organize") && !groupTargetRoot(groupItems)) {
+        const first = groupItems[0] || {};
+        const root = (state.status && state.status.roots || []).find((entry) => entry.path === first.rootPath);
+        toast(`请先为 ${root ? root.name : first.rootPath || "该媒体库"} 选择目标目录`, true);
+        return;
+      }
+    }
+    const allItems = prepared.flat();
+    if (allItems.some((item) => requiredMissing(item).length)) {
+      showFailureModal(allItems);
+      return;
+    }
+    const allPaths = allItems.map((item) => item.path);
+    state.selected = new Set(allPaths);
+    updateSelection();
+    state.previewBusy = true;
+    toast(`正在生成预览（${prepared.length} 组）…`);
+    const entries = [];
+    try {
+      for (let index = 0; index < prepared.length; index += 1) {
+        const groupItems = prepared[index];
+        const paths = groupItems.map((item) => item.path);
+        const targetRoot = groupTargetRoot(groupItems);
+        if (prepared.length > 1) toast(`正在生成预览 ${index + 1}/${prepared.length}…`);
+        const plan = await api("/api/plan", {
+          method: "POST",
+          body: { items: planItemsFor(paths), target_root: targetRoot || null },
+        });
+        entries.push({ plan, sources: paths, targetRoot });
+      }
+      state.planGroups = entries;
+      state.planApplied = false;
+      state.plan = combinePlans(entries);
+      renderPlan(state.plan);
+      $("#plan-modal").showModal();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.previewBusy = false;
+    }
+  }
+
+  async function previewGroupPlan(groupItems) {
+    await previewPlans([groupItems]);
   }
 
   async function buildPlan() {
-    const paths = Array.from(state.selected);
-    if (!paths.length) return;
-    const groups = selectedGroups(paths);
-    const failedItems = [];
-    const failedPaths = new Set();
-    if (itemsNeedTarget(planItemsFor(paths)) && !state.scanTargetRoot) {
-      toast("目录整理模式需要先选择目标目录", true);
-      $("#scan-target-field").classList.remove("hidden");
+    const itemFor = (path) => state.items.find((item) => item.path === path) || {};
+    const paths = Array.from(state.selected).filter((path) => {
+      const row = itemFor(path);
+      return row.path && !itemOrganized(row);
+    });
+    if (!paths.length) {
+      toast("选中的分组都已整理，无需重复整理");
       return;
     }
-    if (!(await confirmDialog(`将按 ${groups.length} 组（电影/电视剧）直接整理，共 ${paths.length} 个文件。`, { title: "确认直接整理？", okText: "开始整理" }))) return;
-    const button = $("#btn-plan");
-    setBusy(button, true, "整理中…");
-    let renamed = 0;
-    let errors = 0;
-    let conflicts = 0;
-    let cleaned = 0;
-    let groupErrors = 0;
-    try {
-      for (let index = 0; index < groups.length; index += 1) {
-        const groupPaths = groups[index];
-        const first = state.items.find((row) => row.path === groupPaths[0]) || {};
-        const label = (first.match && first.match.title) || basename(dirname(groupPaths[0]));
-        setDirectProgress(index, groups.length, `正在处理 ${index + 1}/${groups.length}：${label}`);
-        const groupFailures = validateGroups(groupPaths);
-        if (groupFailures.length) {
-          groupErrors += 1;
-          for (const entry of groupFailures) {
-            if (!failedPaths.has(entry.item.path)) {
-              failedPaths.add(entry.item.path);
-              failedItems.push(entry.item);
-            }
-          }
-          setDirectProgress(index + 1, groups.length, `已跳过 ${index + 1}/${groups.length}：${label}`);
-          continue;
-        }
-        try {
-          const plan = await api("/api/plan", {
-            method: "POST",
-            body: { items: planItemsFor(groupPaths), target_root: state.scanTargetRoot || null },
-          });
-          const okOps = (plan.ops || []).filter((op) => op.status === "ok");
-          if (!okOps.length) {
-            groupErrors += 1;
-            setDirectProgress(index + 1, groups.length, `已跳过 ${index + 1}/${groups.length}：${label}`);
-            continue;
-          }
-          const result = await api("/api/apply", {
-            method: "POST",
-            body: {
-              plan_id: plan.id,
-              sources: okOps.map((op) => op.source),
-              dry_run: false,
-              confirm: true,
-            },
-          });
-          const summary = result.summary || {};
-          renamed += summary.renamed || 0;
-          errors += summary.error || 0;
-          conflicts += summary.conflict || 0;
-          cleaned += (result.cleaned_dirs || []).length;
-          const changed = new Set((result.results || []).filter((r) => r.result === "renamed").map((r) => r.source));
-          changed.forEach((path) => { state.appliedPaths.add(path); state.overrides.delete(path); });
-          state.items = state.items.filter((item) => !changed.has(item.path));
-        } catch (error) {
-          groupErrors += 1;
-        }
-        setDirectProgress(index + 1, groups.length, `已完成 ${index + 1}/${groups.length}`);
-      }
-    } finally {
-      setBusy(button, false);
-      state.selected.clear();
-      renderItems();
-      updateSelection();
-      loadStatus().catch(() => {});
-    }
-    toast(`整理完成：成功 ${renamed}，失败 ${errors}，冲突 ${conflicts}，清理空目录 ${cleaned}${groupErrors ? `，${groupErrors} 组跳过` : ""}`);
-    setDirectProgress(groups.length, groups.length, "整理完成");
-    if (failedItems.length) {
-      showFailureModal(failedItems);
-    }
-    setTimeout(() => $("#direct-progress").classList.add("hidden"), 1600);
-  }
-
-  function itemsNeedTarget(items) {
-    return items.some((item) => item.mode === "organize");
+    const groups = selectedGroups(paths)
+      .map((groupPaths) => groupPaths.map((path) => itemFor(path)).filter((item) => item.path))
+      .filter((groupItems) => groupItems.length);
+    await previewPlans(groups);
   }
 
   function renderPlan(plan) {
     const summary = plan.summary || {};
     const planMode = plan.settings && plan.settings.rename_mode;
     const mode = planMode === "mixed" ? "混合模式" : planMode === "organize" ? "目录整理" : "原地重命名";
+    const organizeMode = planMode === "organize" || planMode === "mixed";
+    const planTitle = $("#plan-title");
+    if (planTitle) planTitle.textContent = organizeMode ? "整理预览" : "改名预览";
+    const confirmLabel = $("#plan-confirm-label");
+    if (confirmLabel) confirmLabel.textContent = organizeMode ? "我已确认以上整理 / 迁移操作" : "我已确认，只改名称、不移动文件";
+    $("#btn-apply").textContent = organizeMode ? "执行整理" : "执行改名";
     $("#plan-chips").innerHTML = `
       <span class="chip">${esc(mode)}</span>
       <span class="chip ok">可改<strong>${summary.ok || 0}</strong></span>
@@ -2393,62 +2510,104 @@
       </tr>`;
     }).join("");
     $("#plan-body").innerHTML = rows || `<tr><td colspan="4"><div class="empty">没有可执行的操作。</div></td></tr>`;
-    state.planPreviewed = false;
+    state.planPreviewed = true;
+    state.planApplied = false;
     $("#plan-confirm").checked = false;
-    $("#plan-confirm").disabled = true;
+    $("#plan-confirm").disabled = false;
     $("#btn-dry-run").disabled = false;
-    $("#btn-apply").disabled = true;
-    $("#apply-results").innerHTML = `<div class="hint">先点“预览（不改盘）”核对当前名称 → 新名称；预览完成后才能勾选确认并执行。</div>`;
+    $("#btn-apply").disabled = !((summary.ok || 0) > 0);
+    $("#apply-results").innerHTML = `<div class="hint">核对当前名称 → 新名称；勾选确认后可直接执行。需要再次核对可点「预览（不改盘）」。</div>`;
   }
 
   async function runApply(dryRun) {
-    if (!state.plan) return;
-    if (!dryRun && !state.planPreviewed) {
-      toast("请先点“预览（不改盘）”，确认名称无误", true);
-      return;
-    }
+    if (!state.plan || state.planApplied) return;
     if (!dryRun && !$("#plan-confirm").checked) {
       toast("请先勾选确认项", true);
       return;
     }
-    const sources = Array.from(state.selected);
+    const entries = state.planGroups && state.planGroups.length
+      ? state.planGroups
+      : [{ plan: state.plan, sources: Array.from(state.selected), targetRoot: null }];
+    if (!entries.length) return;
     const buttons = [$("#btn-dry-run"), $("#btn-apply")];
     buttons.forEach((button) => { button.disabled = true; });
     const original = $("#btn-apply").textContent;
     $("#btn-apply").textContent = dryRun ? "预览中…" : "执行中…";
+    const totals = {
+      summary: { renamed: 0, would_rename: 0, error: 0, conflict: 0, same: 0 },
+      results: [],
+      cleaned_dirs: [],
+    };
+    let lastError = "";
     try {
-      const result = await api("/api/apply", {
-        method: "POST",
-        body: {
-          plan_id: state.plan.id,
-          sources,
-          dry_run: dryRun,
-          confirm: !dryRun,
-        },
-      });
+      for (const entry of entries) {
+        const plan = entry.plan;
+        const sources = entry.sources && entry.sources.length
+          ? entry.sources
+          : (plan.ops || []).filter((op) => op.status === "ok").map((op) => op.source);
+        try {
+          const result = await api("/api/apply", {
+            method: "POST",
+            body: { plan_id: plan.id, sources, dry_run: dryRun, confirm: !dryRun },
+          });
+          const summary = result.summary || {};
+          for (const key of Object.keys(totals.summary)) {
+            totals.summary[key] += Number(summary[key] || 0);
+          }
+          totals.results.push(...(result.results || []));
+          totals.cleaned_dirs.push(...(result.cleaned_dirs || []));
+          if (!dryRun && summary.renamed > 0) {
+            const renamed = new Set(
+              (result.results || [])
+                .filter((row) => row.result === "renamed")
+                .map((row) => row.source)
+            );
+            const groupKey = sources[0] ? dirname(sources[0]) : "";
+            renamed.forEach((path) => {
+              state.overrides.delete(path);
+              state.appliedPaths.add(path);
+              const row = state.items.find((item) => item.path === path);
+              if (row) {
+                row.organized = true;
+                row.autoStatus = "done";
+              }
+            });
+            if (groupKey) {
+              state.autoStates[groupKey] = {
+                status: sources.every((path) => renamed.has(path)) ? "done" : "incomplete",
+                total: sources.length,
+              };
+            }
+          }
+        } catch (error) {
+          lastError = error.message || "";
+          totals.summary.error += 1;
+          totals.results.push({ result: "error", source: sources[0] || "", target: "", error: lastError });
+        }
+      }
+      renderApply(totals, dryRun);
       if (dryRun) {
-        state.planPreviewed = true;
-        $("#plan-confirm").disabled = false;
-      }
-      renderApply(result, dryRun);
-      if (!dryRun && result.summary.renamed > 0) {
-        toast(`已改名 ${result.summary.renamed} 项`);
-        loadStatus().catch(() => {});
-        const renamed = new Set((result.results || []).filter((r) => r.result === "renamed").map((r) => r.source));
-        state.items = state.items.filter((item) => !renamed.has(item.path));
+        toast("预览完成，没有修改云盘");
+      } else {
+        state.planApplied = true;
         state.selected.clear();
-        renamed.forEach((path) => state.overrides.delete(path));
+        if (totals.summary.renamed > 0) {
+          toast(`已整理完成：改名 ${totals.summary.renamed} 项`);
+        } else if (lastError) {
+          toast(`整理失败：${lastError}`, true);
+        } else {
+          toast("整理完成");
+        }
+        loadStatus().catch(() => {});
         renderItems();
+        updateSelection();
       }
-    } catch (error) {
-      toast(error.message, true);
     } finally {
       buttons.forEach((button) => { button.disabled = false; });
       $("#btn-apply").textContent = original;
-      $("#btn-dry-run").disabled = false;
-      $("#btn-apply").disabled = dryRun
-        ? (!state.planPreviewed || !((state.plan && state.plan.summary.ok) > 0))
-        : !((state.plan && state.plan.summary.ok) > 0);
+      $("#btn-dry-run").disabled = state.planApplied;
+      $("#btn-apply").disabled = state.planApplied
+        || !((state.plan && state.plan.summary && state.plan.summary.ok) > 0);
     }
   }
 
@@ -2467,7 +2626,7 @@
       <div class="result-list">${(result.results || []).map((row) => `
         <div class="result-item"><div class="st ${esc(row.result)}">${esc(resultLabel(row.result))}</div>
         <div>${esc(basename(row.target))}${row.error ? `<div class="errtxt">${esc(row.error)}</div>` : ""}</div></div>`).join("") || `<div class="empty">没有结果</div>`}</div>
-      ${dryRun ? `<div class="hint" style="margin-top:10px">这是预览，没有对云盘做任何修改。核对无误后勾选下方“我已确认”，再点“执行改名”。</div>` : ""}`;
+      ${dryRun ? `<div class="hint" style="margin-top:10px">这是预览，没有对云盘做任何修改。核对无误后勾选下方确认项，再点「执行」即可。</div>` : ""}`;
   }
 
   // ------------------------------------------------------------------ media
@@ -2913,7 +3072,6 @@
       });
       state.settings = data.settings;
       await loadStatus();
-      additions.forEach((root) => state.scanRoots.add(root.path));
       renderStatus();
       if (state.tab === "settings") fillSettings();
     }
@@ -3258,7 +3416,6 @@
     $("#btn-probe-log").addEventListener("click", () => showLog("媒体探测日志", state.probeLogText));
     $("#btn-preview-log").addEventListener("click", () => showLog("目录预览日志", state.previewLogText));
     $("#btn-log-close").addEventListener("click", () => $("#log-modal").close());
-    $("#btn-rematch-all").addEventListener("click", rematchAll);
     $("#btn-cd2-test").addEventListener("click", testCd2);
     $("#btn-cd2-save").addEventListener("click", () => saveCd2());
     ["set-movie-template", "set-tv-template", "set-movie-folder-template", "set-tv-folder-template",
@@ -3277,6 +3434,11 @@
     });
     renderFieldLibrary();
     $("#btn-save-settings").addEventListener("click", saveSettings);
+    $("#btn-history-refresh").addEventListener("click", () => renderHistory().catch((error) => toast(error.message, true)));
+    $("#history-list").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-history-undo]");
+      if (button) undoHistoryBatch(button.dataset.historyUndo);
+    });
     $("#btn-test-tmdb").addEventListener("click", testTmdb);
     $("#btn-clear-cache").addEventListener("click", async () => {
       if (!(await confirmDialog("清空媒体探测缓存和 TMDB 缓存？不会影响改名历史。", { title: "清空缓存", okText: "清空", danger: true }))) return;
@@ -3387,7 +3549,212 @@
     } catch (_) { /* restoring tasks is a convenience, never fatal */ }
   }
 
+  // ------------------------------------------------------------------ custom select
+  // Native <select> popups are OS-rendered and cannot be themed; replace the
+  // visible control with a themed trigger + fixed menu while keeping the real
+  // <select> in the DOM so existing value/change wiring keeps working.
+  const nativeSelectValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  let activeCustomSelect = null;
+
+  function closeCustomSelect() {
+    if (!activeCustomSelect) return;
+    activeCustomSelect.wrapper.classList.remove("open");
+    activeCustomSelect.trigger.setAttribute("aria-expanded", "false");
+    activeCustomSelect = null;
+  }
+
+  function positionCustomMenu(wrapper, trigger, menu) {
+    const rect = trigger.getBoundingClientRect();
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    menu.style.minWidth = `${Math.round(rect.width)}px`;
+    menu.style.maxWidth = `${Math.min(320, window.innerWidth - 16)}px`;
+    const menuRect = menu.getBoundingClientRect();
+    let left = Math.min(rect.left, window.innerWidth - menuRect.width - 8);
+    left = Math.max(8, left);
+    let top = rect.bottom + 6;
+    if (top + menuRect.height > window.innerHeight - 8) {
+      top = Math.max(8, rect.top - menuRect.height - 6);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  function enhanceCustomSelect(select) {
+    if (!select || select.dataset.customSelect) return;
+    if (select.multiple || select.size > 1) return;
+    select.dataset.customSelect = "1";
+
+    const wrapper = document.createElement("span");
+    wrapper.className = `custom-select ${select.className || ""}`.replace(/\s+/g, " ").trim();
+    select.parentNode.insertBefore(wrapper, select);
+    wrapper.appendChild(select);
+    select.classList.add("custom-select-native");
+    select.setAttribute("tabindex", "-1");
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "custom-select-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.innerHTML = '<span class="custom-select-value"></span><svg class="custom-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+
+    const menu = document.createElement("div");
+    menu.className = "custom-select-menu";
+    menu.setAttribute("role", "listbox");
+
+    wrapper.appendChild(trigger);
+    wrapper.appendChild(menu);
+
+    const valueEl = trigger.querySelector(".custom-select-value");
+
+    const syncTrigger = () => {
+      const option = select.options[select.selectedIndex];
+      const text = option ? option.textContent.trim() : "";
+      valueEl.textContent = text;
+      trigger.title = text;
+      trigger.disabled = select.disabled;
+      wrapper.classList.toggle("disabled", select.disabled);
+    };
+
+    const buildMenu = () => {
+      menu.innerHTML = "";
+      const selected = select.selectedIndex;
+      Array.from(select.options).forEach((option, index) => {
+        if (option.hidden) return;
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "custom-select-option";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", index === selected ? "true" : "false");
+        item.dataset.value = option.value;
+        item.disabled = option.disabled;
+        if (index === selected) item.classList.add("selected");
+        const check = document.createElement("span");
+        check.className = "custom-select-check";
+        check.textContent = index === selected ? "✓" : "";
+        const label = document.createElement("span");
+        label.className = "custom-select-label";
+        label.textContent = option.textContent;
+        item.appendChild(check);
+        item.appendChild(label);
+        item.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const changed = select.value !== option.value;
+          select.value = option.value;
+          if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
+          closeCustomSelect();
+          trigger.focus({ preventScroll: true });
+        });
+        menu.appendChild(item);
+      });
+    };
+
+    const openMenu = () => {
+      closeCustomSelect();
+      buildMenu();
+      wrapper.classList.add("open");
+      trigger.setAttribute("aria-expanded", "true");
+      activeCustomSelect = { wrapper, trigger, menu, select, buildMenu };
+      syncTrigger();
+      positionCustomMenu(wrapper, trigger, menu);
+      const current = menu.querySelector(".custom-select-option.selected:not(:disabled)")
+        || menu.querySelector(".custom-select-option:not(:disabled)");
+      if (current) current.focus({ preventScroll: true });
+    };
+
+    trigger.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (activeCustomSelect && activeCustomSelect.trigger === trigger) {
+        closeCustomSelect();
+        return;
+      }
+      openMenu();
+    });
+    trigger.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!activeCustomSelect || activeCustomSelect.trigger !== trigger) openMenu();
+      }
+    });
+    menu.addEventListener("keydown", (event) => {
+      const options = Array.from(menu.querySelectorAll(".custom-select-option:not(:disabled)"));
+      const index = options.indexOf(document.activeElement);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const next = event.key === "ArrowDown"
+          ? Math.min(index + 1, options.length - 1)
+          : Math.max(index - 1, 0);
+        if (options[next]) options[next].focus({ preventScroll: true });
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        if (options[0]) options[0].focus({ preventScroll: true });
+      } else if (event.key === "End") {
+        event.preventDefault();
+        if (options[options.length - 1]) options[options.length - 1].focus({ preventScroll: true });
+      } else if (event.key === "Tab") {
+        closeCustomSelect();
+      }
+    });
+
+    Object.defineProperty(select, "value", {
+      configurable: true,
+      get() { return nativeSelectValue.get.call(select); },
+      set(value) {
+        nativeSelectValue.set.call(select, value);
+        syncTrigger();
+        if (activeCustomSelect && activeCustomSelect.select === select) buildMenu();
+      },
+    });
+
+    const label = select.closest("label");
+    if (label && !label.dataset.customSelectLabel) {
+      label.dataset.customSelectLabel = "1";
+      label.addEventListener("click", (event) => {
+        if (event.target.closest(".custom-select")) return;
+        event.preventDefault();
+        trigger.click();
+      });
+    }
+
+    syncTrigger();
+  }
+
+  function initCustomSelects() {
+    document.querySelectorAll("select:not([data-custom-select])").forEach(enhanceCustomSelect);
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches("select:not([data-custom-select])")) enhanceCustomSelect(node);
+          node.querySelectorAll("select:not([data-custom-select])").forEach(enhanceCustomSelect);
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("pointerdown", (event) => {
+      if (activeCustomSelect && !activeCustomSelect.wrapper.contains(event.target)) closeCustomSelect();
+    }, true);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && activeCustomSelect) {
+        event.preventDefault();
+        const trigger = activeCustomSelect.trigger;
+        closeCustomSelect();
+        trigger.focus({ preventScroll: true });
+      }
+    });
+    window.addEventListener("scroll", (event) => {
+      if (!activeCustomSelect) return;
+      if (activeCustomSelect.wrapper.contains(event.target)) return;
+      closeCustomSelect();
+    }, true);
+    window.addEventListener("resize", closeCustomSelect);
+  }
+
   async function init() {
+    initCustomSelects();
     loadScanConfig();
     bindStatic();
     bindScan();
@@ -3398,7 +3765,7 @@
     }
     await restoreLastScan();
     const initial = (location.hash || "").replace("#", "");
-    if (["dashboard", "scan", "probe", "cd2", "settings"].includes(initial)) {
+    if (["dashboard", "scan", "probe", "cd2", "history", "settings"].includes(initial)) {
       showTab(initial, false);
     }
     if (!state.settings) fillSettings();
@@ -3409,7 +3776,7 @@
 
   window.addEventListener("hashchange", () => {
     const name = (location.hash || "").replace("#", "");
-    if (["dashboard", "scan", "probe", "cd2", "settings"].includes(name) && name !== state.tab) {
+    if (["dashboard", "scan", "probe", "cd2", "history", "settings"].includes(name) && name !== state.tab) {
       showTab(name, false);
     }
   });

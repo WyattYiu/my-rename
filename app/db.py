@@ -286,6 +286,40 @@ class Database:
         )
         conn.commit()
 
+    def delete_scan_jobs(self, root: str, *, keep_active: bool = True) -> int:
+        """Delete stored scan jobs for a root (and their retained results)."""
+        conn = self.connection()
+        rows = conn.execute("SELECT id, status, meta FROM jobs WHERE kind = 'scan'").fetchall()
+        ids: list[str] = []
+        for row in rows:
+            try:
+                meta = json.loads(row["meta"] or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            if meta.get("root") != root:
+                continue
+            if keep_active and row["status"] in ("queued", "running"):
+                continue
+            ids.append(row["id"])
+        if not ids:
+            return 0
+        conn.executemany("DELETE FROM jobs WHERE id = ?", [(job_id,) for job_id in ids])
+        conn.commit()
+        return len(ids)
+
+    def delete_probe_cache_prefix(self, prefix: str) -> int:
+        base = (prefix or "").rstrip("/")
+        if not base:
+            return 0
+        escaped = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        conn = self.connection()
+        cursor = conn.execute(
+            "DELETE FROM probe_cache WHERE path = ? OR path LIKE ? ESCAPE '\\'",
+            (base, escaped + "/%"),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+
     def clear_probe_cache(self) -> None:
         conn = self.connection()
         conn.execute("DELETE FROM probe_cache")

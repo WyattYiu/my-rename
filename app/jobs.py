@@ -44,6 +44,7 @@ class Job:
     auto_states: dict = field(default_factory=dict)
     item_states: dict = field(default_factory=dict)
     scan_stage: str = ""
+    current_file: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -66,6 +67,7 @@ class Job:
             "meta": self.meta,
             "paused": self.paused,
             "alert": self.alert,
+            "current_file": self.current_file,
         }
         if include_result and self.status in ("done", "cancelled", "error"):
             data["result"] = self.result
@@ -241,6 +243,19 @@ class JobManager:
             job.message = "正在取消…"
         return True
 
+    def clear_scan_root(self, root: str, *, keep_active: bool = True) -> int:
+        """Drop terminal scan jobs for *root* from memory and SQLite."""
+        with self.lock:
+            stale = [
+                job.id for job in self.jobs.values()
+                if job.kind == "scan"
+                and (job.meta or {}).get("root") == root
+                and not (keep_active and job.status in ("queued", "running"))
+            ]
+            for job_id in stale:
+                self.jobs.pop(job_id, None)
+        return self.db.delete_scan_jobs(root, keep_active=keep_active)
+
     def list(self, limit: int = 20) -> list[dict]:
         with self.lock:
             live = [job.public() for job in self.jobs.values()]
@@ -251,3 +266,28 @@ class JobManager:
         merged = live + [item for item in stored if item["id"] not in live_ids]
         merged.sort(key=lambda item: item.get("created_at", 0), reverse=True)
         return merged[:limit]
+
+
+def group_override(items: list[dict]) -> dict:
+    """Fields a group-level manual edit applies to every episode."""
+    first = items[0] if items else {}
+    override: dict = {"manual": dict(first.get("manual") or {})}
+    for key in ("tmdb_id", "media_type", "title", "year"):
+        value = first.get(key)
+        if value not in (None, ""):
+            override[key] = value
+    return override
+
+
+def apply_group_override(request: dict, override: dict | None) -> dict:
+    """Merge a group override into one per-file plan request."""
+    if not override:
+        return request
+    manual = {**(request.get("manual") or {}), **(override.get("manual") or {})}
+    if manual:
+        request["manual"] = manual
+    for key in ("tmdb_id", "media_type", "title", "year"):
+        value = override.get(key)
+        if value not in (None, ""):
+            request[key] = value
+    return request
