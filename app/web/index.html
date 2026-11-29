@@ -272,7 +272,7 @@
             <label class="field" title="CD2 远程流探测最多读取的数据量；本地盘使用上面的本地探测读取量">
               <span>网盘探测读取量（MB）</span><input type="number" id="set-read-mb-remote" name="probe_read_mb_remote" min="4" max="512">
             </label>
-            <label class="field"><span></span><span class="hint">CD2 远程流探测最多读取的数据量；越小越省流量、对网盘更友好，moov 在文件尾部的 MP4 可能需要调大。</span></label>
+            <label class="field"><span></span><span class="hint">全局设置，作用于所有媒体库扫描、单文件探测与整理预览；保存后立即生效。越小越省流量、对网盘更友好，moov 在文件尾部的 MP4 可能需要调大。</span></label>
           </div>
           <p class="hint">默认精确优先：MediaInfo 全速解析 + ffprobe 大 probesize + 动态 HDR 解码检测，尽量不漏 HDR Vivid / HDR10+ 和多音轨。探测读取量是 ffprobe 单次分析的 probesize，不是整个文件。</p>
           <div class="check-row">
