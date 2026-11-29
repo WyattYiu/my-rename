@@ -10,6 +10,7 @@ import queue
 import threading
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -264,6 +265,19 @@ def _live_interval(live: Settings | None, fallback: Settings) -> float:
         return 0.0
 
 
+def _probe_workers(settings: Settings) -> int:
+    """How many files one library may probe at the same time.
+
+    Only the probe/read phase is parallel. TMDB matching stays in the consumer
+    thread for ordering, and rename / move stays serial in
+    ``renamer._APPLY_LOCK`` regardless of this value.
+    """
+    try:
+        return max(1, min(8, int(settings.data.get("concurrency", 1) or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _refresh_probe_runner(runner, live: Settings | None) -> None:
     if live is None:
         return
@@ -320,10 +334,12 @@ def scan_root(
 
     use_probe = bool(settings.data["probe_on_scan"]) and not fast
     interval = max(0.0, float(settings.data.get("scan_interval", 1.0) or 0))
-    sequential = use_probe and interval > 0
+    workers = _probe_workers(settings)
+    # >1 recognition workers uses the concurrent probe pool; otherwise keep the
+    # historical one-file-at-a-time pacing.
+    sequential = use_probe and interval > 0 and workers <= 1
     total_steps = total * (2 if use_probe else 1)
     if use_probe and total and not sequential:
-        workers = int(settings.data["concurrency"])
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe") as pool:
             futures = {}
             for index, entry in enumerate(files):
@@ -366,7 +382,9 @@ def scan_root(
             raise JobCancelled()
         _wait_if_paused(pause_event, cancel_event)
         current_interval = _live_interval(live_settings, settings)
-        if current_interval > 0 and index > 0:
+        # Concurrent probing already paced the reads; don't throttle the
+        # matching pass again.
+        if current_interval > 0 and index > 0 and (sequential or not use_probe):
             time.sleep(current_interval)
         if sequential:
             _refresh_probe_runner(probe_runner, live_settings)
@@ -592,54 +610,117 @@ def scan_cd2(
         pending_group = []
         pending_key = None
 
-    index = 0
+    def probe_one(entry: FileEntry) -> tuple[dict | None, str]:
+        """Probe one remote file.
+
+        TMDB matching and group callbacks stay in the consumer thread, so the
+        existing group order (and the organize queue) is unchanged while the
+        slow ffprobe / HTTP part runs in the probe pool.
+        """
+        if fast:
+            return None, ""
+        try:
+            url = download_url(
+                settings.data.get("cd2_url") or "", entry.path,
+                username=settings.data.get("cd2_username", ""),
+                password=settings.data.get("cd2_password", ""),
+                token=settings.data.get("cd2_token", ""),
+            )
+            media = probe_runner.probe_remote(
+                entry.path, url, size=entry.size, mtime=entry.mtime,
+            )
+            return media, ""
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    workers = _probe_workers(settings)
+    pending: deque = deque()
+    submitted = 0
+    processed = 0
+    stop = False
     probe_streak = 0
     probe_waits = [60.0, 120.0, 300.0, 600.0, 1200.0]
-    try:
+
+    def next_entry(wait: bool):
+        """Get the next discovered file without stalling the consumer."""
+        if not wait:
+            try:
+                return file_queue.get_nowait()
+            except queue.Empty:
+                return None
         while True:
-            entry = file_queue.get()
-            if entry is stop_marker:
-                break
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelled()
-            _wait_if_paused(pause_event, cancel_event)
-            current_interval = _live_interval(live_settings, settings)
-            if current_interval > 0 and index > 0:
-                time.sleep(current_interval)
-            _refresh_probe_runner(probe_runner, live_settings)
-            if on_stage is not None:
-                on_stage(entry.path, "probing")
-            parsed = parse_release_name(entry.name)
-            media = None
-            error = ""
-            if not fast:
-                try:
-                    url = download_url(
-                        settings.data.get("cd2_url") or "", entry.path,
-                        username=settings.data.get("cd2_username", ""),
-                        password=settings.data.get("cd2_password", ""),
-                        token=settings.data.get("cd2_token", ""),
-                    )
-                    media = probe_runner.probe_remote(
-                        entry.path, url, size=entry.size, mtime=entry.mtime,
-                    )
-                    stats["probed"] += 1
-                    if probe_streak and on_probe_recovered is not None:
-                        on_probe_recovered()
+            try:
+                return file_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+    def submit_one(wait: bool = True) -> str:
+        nonlocal submitted, stop
+        entry = next_entry(wait)
+        if entry is None:
+            return "empty"
+        if entry is stop_marker:
+            stop = True
+            return "stop"
+        _wait_if_paused(pause_event, cancel_event)
+        current_interval = _live_interval(live_settings, settings)
+        # Spread submissions instead of sleeping a full interval per file.
+        # With N workers this keeps the old files/second pacing while filling
+        # all N probe slots.
+        submit_interval = current_interval / workers if workers > 1 else current_interval
+        if submit_interval > 0 and submitted > 0:
+            _paced_sleep(submit_interval, pause_event, cancel_event)
+        _refresh_probe_runner(probe_runner, live_settings)
+        if on_stage is not None:
+            on_stage(entry.path, "probing")
+        pending.append((entry, executor.submit(probe_one, entry)))
+        submitted += 1
+        return "submitted"
+
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-cd2")
+    try:
+        for _ in range(workers):
+            if submit_one(wait=False) != "submitted":
+                break
+        while pending or not stop:
+            while not stop and len(pending) < workers:
+                if submit_one(wait=not pending) != "submitted":
+                    break
+            if not pending:
+                if stop:
+                    break
+                continue
+            entry, future = pending.popleft()
+            media, error = future.result()
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelled()
+
+            # Probe backoff is shared by the whole library and evaluated in
+            # the consumer, which also stops new submissions while cooling down.
+            if error:
+                stats["probe_failed"] += 1
+                probe_streak += 1
+                delay = probe_waits[min(probe_streak, len(probe_waits)) - 1]
+                if on_probe_backoff is not None:
+                    on_probe_backoff(probe_streak, delay)
+                _paced_sleep(delay, pause_event, cancel_event)
+                if probe_streak >= len(probe_waits):
+                    if on_probe_halt is not None:
+                        on_probe_halt(probe_streak)
+                    _wait_if_paused(pause_event, cancel_event)
                     probe_streak = 0
-                except Exception as exc:
-                    stats["probe_failed"] += 1
-                    error = f"{type(exc).__name__}: {exc}"
-                    probe_streak += 1
-                    delay = probe_waits[min(probe_streak, len(probe_waits)) - 1]
-                    if on_probe_backoff is not None:
-                        on_probe_backoff(probe_streak, delay)
-                    _paced_sleep(delay, pause_event, cancel_event)
-                    if probe_streak >= len(probe_waits):
-                        if on_probe_halt is not None:
-                            on_probe_halt(probe_streak)
-                        _wait_if_paused(pause_event, cancel_event)
-                        probe_streak = 0
+            elif not fast:
+                stats["probed"] += 1
+                if probe_streak and on_probe_recovered is not None:
+                    on_probe_recovered()
+                probe_streak = 0
+
+            parsed = parse_release_name(entry.name)
+            parsed.web_source = best_web_source(
+                parsed.web_source, (media or {}).get("web_source")
+            )
             item = ScanItem(
                 path=entry.path, name=entry.name, size=entry.size,
                 mtime=entry.mtime, release=parsed, media=media, error=error,
@@ -678,10 +759,17 @@ def scan_cd2(
                 finish_group()
             pending_key = group_key
             pending_group.append(item)
-            index += 1
-            total_hint = max(discovery["count"], index)
-            progress(index, total_hint, f"{entry.name} :: {_scan_log_line(parsed, media, item.match, item.error)}")
+            processed += 1
+            progress(
+                processed,
+                max(discovery["count"], processed),
+                f"{entry.name} :: {_scan_log_line(parsed, media, item.match, item.error)}",
+            )
     finally:
+        if cancel_event is not None and cancel_event.is_set():
+            executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            executor.shutdown(wait=True)
         discovery_thread.join(timeout=5)
         finish_group()
 

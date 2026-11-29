@@ -878,7 +878,8 @@
     const root = (state.status && state.status.roots || []).find((entry) => entry.path === path);
     if (!root) return toast("媒体库不存在", true);
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
-    if (active.length >= 5) return toast("最多同时执行 5 组，请等待已有任务完成", true);
+    const limit = (state.status && state.status.settings && state.status.settings.max_parallel_scans) || 5;
+    if (active.length >= limit) return toast(`最多同时执行 ${limit} 组，请等待已有任务完成`, true);
     const existing = state.scanTasks.find((task) => task.path === path);
     if (existing && ["queued", "running"].includes(existing.status)) return toast("该媒体库正在扫描", true);
     const mode = state.scanModes.get(path) || "organize";
@@ -906,14 +907,15 @@
   async function startAllRoots(autoOrganize) {
     const roots = (state.status && state.status.roots) || [];
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
-    const slots = Math.max(0, 5 - active.length);
+    const limit = (state.status && state.status.settings && state.status.settings.max_parallel_scans) || 5;
+    const slots = Math.max(0, limit - active.length);
     const candidates = roots.filter((root) => !active.some((task) => task.path === root.path));
-    if (!slots) return toast("最多同时执行 5 组，请等待已有任务完成", true);
+    if (!slots) return toast(`最多同时执行 ${limit} 组，请等待已有任务完成`, true);
     if (!candidates.length) return toast("没有可启动的媒体库", true);
     if (autoOrganize) {
       const missing = candidates.find((root) => (state.scanModes.get(root.path) || "organize") === "organize" && !state.scanTargets.get(root.path));
       if (missing) return toast(`请先为 ${missing.name} 选择目录整理目标`, true);
-      if (!(await confirmDialog(`将启动全部目录（最多 5 组）并按电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "全部开始整理？", okText: "全部开始" }))) return;
+      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按电影/电视剧自动整理；信息不完整的分组会跳过。`, { title: "全部开始整理？", okText: "全部开始" }))) return;
     }
     const batch = candidates.slice(0, slots);
     for (const root of batch) {
@@ -3095,6 +3097,7 @@
     $("#set-threshold").value = settings.tmdb_threshold;
     $("#set-deep-hdr").value = settings.deep_hdr || "always";
     $("#set-audio-lang").value = settings.audio_prefer_lang || "";
+    $("#set-max-scans").value = settings.max_parallel_scans ?? 5;
     $("#set-concurrency").value = settings.concurrency;
     $("#set-timeout").value = settings.probe_timeout;
     $("#set-ffprobe-timeout").value = settings.ffprobe_timeout ?? 6;
@@ -3131,6 +3134,7 @@
         tmdb_threshold: Number($("#set-threshold").value),
         deep_hdr: $("#set-deep-hdr").value,
         audio_prefer_lang: $("#set-audio-lang").value.trim(),
+        max_parallel_scans: Number($("#set-max-scans").value),
         concurrency: Number($("#set-concurrency").value),
         probe_timeout: Number($("#set-timeout").value),
         ffprobe_timeout: Number($("#set-ffprobe-timeout").value),

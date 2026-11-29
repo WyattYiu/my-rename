@@ -33,7 +33,8 @@
 | 五大分类 | 电影 / 电视剧 / 动漫 / 综艺 / 纪录片；电视剧再分港台剧、国产剧、韩剧、日剧、欧美剧、其他剧 |
 | 深度探测 | ffprobe + MediaInfo 双引擎；本地探测额外解码多帧，识别 HDR Vivid、HDR10+、Dolby Vision |
 | HDR / 音轨 | Dolby Vision P5/P7/P8、HDR10、HDR10+、HLG、HDR Vivid；Atmos、DTS:X、Audio Vivid 等 |
-| 多媒体库 | 每个媒体库独立任务，最多 5 组并行扫描，结果合并展示 |
+| 多媒体库 | 每个媒体库独立任务，并行组数可配置（默认 5，最大 10），结果合并展示 |
+| 探测 / 整理分离 | 并发探测（CD2 与本地）；整理串行执行，避免并发写坏目录 |
 | 安全执行 | 先预览、字段校验、冲突检测；确认后才执行；SQLite 记录操作并支持整批撤销 |
 | Web UI | 分组列表、海报、搜索、状态筛选、点击复制、手机 / 平板自适应 |
 | 访问控制 | 可选 HTTP Basic 登录；默认只监听本机 / 局域网 |
@@ -124,7 +125,7 @@ docker compose up -d --build
 services:
   my-rename:
     build: .
-    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.20}
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:0.3.21}
     container_name: my-rename
     restart: unless-stopped
     network_mode: host
@@ -161,7 +162,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:0.3.20
+wyattyiu/my-rename:0.3.21
 wyattyiu/my-rename:latest
 ```
 
@@ -284,7 +285,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
 
 ### 扫描与识别
 
-- 每个媒体库独立任务并行扫描，最多 5 组；
+- 每个媒体库独立任务；「并行扫描库数」控制同时扫描的媒体库数量（默认 5，最大 10）；
+- 「并发探测数（每库）」控制每个库同时探测的文件数，CD2 原生扫描同样生效；总探测进程数约等于「并行扫描库数 × 并发探测数」；TMDB 匹配与分组在消费线程按顺序串行；整理阶段由全局锁串行执行，重命名 / 迁移始终单线程；
+- 「扫描文件间隔」是 CD2 的限流节奏；并发大于 1 时按「间隔 ÷ 并发」提交；
 - 扫描时按目录流式返回结果，电影 / 电视剧 / 动漫 / 综艺 / 纪录片分组展示；
 - 分组状态包括：识别中、探测中、待确认、待补全、探测异常、已识别、整理中、已整理、已跳过、整理失败；
 - 支持按电影 / 电视剧切换、按标题 / TMDB ID 搜索、按状态筛选、按时间或名称排序。
@@ -515,7 +518,7 @@ screenshots/         README 页面截图
 
 **重新探测点了没反应？**
 
-远程探测可能需要几十秒。0.3.20 会立即显示「探测中…」、逐文件进度和真实失败原因；如果长时间不结束，请查看后台日志中的 CD2 / ffprobe 错误。
+远程探测可能需要几十秒。从 0.3.19 起，重新探测会立即显示「探测中…」、逐文件进度和真实失败原因；如果长时间不结束，请查看后台日志中的 CD2 / ffprobe 错误。
 
 **分类不对？**
 

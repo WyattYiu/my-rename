@@ -59,6 +59,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "skip_dirs": list(DEFAULT_SKIP_DIRS),
     "skip_patterns": list(DEFAULT_SKIP_PATTERNS),
     "concurrency": 1,
+    "max_parallel_scans": 5,
     "probe_timeout": 120,
     "ffprobe_timeout": 6.0,
     "scan_interval": 3.0,
@@ -270,6 +271,12 @@ class Settings:
         if self.data["deep_hdr"] not in ("auto", "always", "off"):
             self.data["deep_hdr"] = "always"
         self.data["concurrency"] = max(1, min(8, int(self.data["concurrency"])))
+        try:
+            self.data["max_parallel_scans"] = max(
+                1, min(10, int(self.data.get("max_parallel_scans", 5)))
+            )
+        except (TypeError, ValueError):
+            self.data["max_parallel_scans"] = 5
         self.data["probe_timeout"] = max(30, min(1800, int(self.data["probe_timeout"])))
         self.data["probe_read_mb"] = max(8, min(512, int(self.data.get("probe_read_mb", 128))))
         self.data["cd2_url"] = str(self.data.get("cd2_url") or "http://host.docker.internal:19798").strip().rstrip("/")

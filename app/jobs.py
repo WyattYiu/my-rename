@@ -79,9 +79,27 @@ class JobManager:
         self.jobs: dict[str, Job] = {}
         self.lock = threading.RLock()
 
-    def submit(self, kind: str, fn: Callable[[Callable, threading.Event], Any]) -> Job:
+    def submit(
+        self,
+        kind: str,
+        fn: Callable[[Callable, threading.Event], Any],
+        *,
+        limit: int | None = None,
+    ) -> Job | None:
+        """Start a job; return None when the kind already reached *limit*.
+
+        The check and the registration happen under the same lock, so two
+        simultaneous scan requests cannot exceed the configured limit.
+        """
         job = Job(id=uuid.uuid4().hex, kind=kind)
         with self.lock:
+            if limit is not None:
+                active = sum(
+                    1 for item in self.jobs.values()
+                    if item.kind == kind and item.status in ("queued", "running")
+                )
+                if active >= limit:
+                    return None
             self.jobs[job.id] = job
         self.db.upsert_job(
             job.id, kind=kind, status="queued", created_at=job.created_at, updated_at=job.updated_at

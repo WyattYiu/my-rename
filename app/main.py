@@ -214,7 +214,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         shutil.move(legacy_db, db_path)
     db = Database(db_path)
     db.init()
-    jobs = JobManager(db, max_workers=5)
+    jobs = JobManager(db, max_workers=10)
     plans = PlanStore()
     cd2_monitor = CD2Monitor(
         settings.data.get("cd2_watch_dirs", []),
@@ -353,6 +353,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 "deep_hdr": settings.data["deep_hdr"],
                 "audio_prefer_lang": settings.data["audio_prefer_lang"],
                 "scan_prefs": settings.data.get("scan_prefs", {}),
+                "max_parallel_scans": int(settings.data.get("max_parallel_scans", 5)),
             },
             "stats": stats,
             "recent_jobs": jobs.list(5),
@@ -610,6 +611,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @app.post("/api/scan")
     def start_scan(payload: ScanRequest):
+        limit = int(settings.data.get("max_parallel_scans", 5))
         root_path, _root = _resolve_root(payload.root)
         native = bool(settings.data.get("cd2_native", True)) or not os.path.isdir(root_path)
         mode_value = "organize" if payload.mode == "organize" else "inplace"
@@ -850,7 +852,12 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     job.scan_stage = ""
                 tmdb.close()
 
-        job = jobs.submit("scan", run)
+        job = jobs.submit("scan", run, limit=limit)
+        if job is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"同时扫描的媒体库已达上限（{limit} 组），请等待完成或调高「并行扫描库数」",
+            )
         job_holder["job"] = job
         job.meta = {
             "root": root_path, "root_name": _root.get("name") or root_path,

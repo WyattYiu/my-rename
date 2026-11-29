@@ -34,6 +34,8 @@ SIDECAR_EXTENSIONS = {
     ".nfo", ".jpg", ".jpeg", ".png", ".webp",
 }
 
+# Recognition may run with many workers, but rename / move writes are
+# serialized across every library and job.  Organizing stays single-threaded.
 _APPLY_LOCK = threading.Lock()
 
 
