@@ -75,6 +75,22 @@
   const esc = (value) => String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[ch]));
+  // 冗长引擎编码名 -> 通用简称（与后端 normalize_audio_label 对齐），
+  // 用于探测缓存里已存在的长名（如 "MP2 (MPEG audio layer 2)"）。
+  const shortAudioLabel = (label) => {
+    let text = String(label || "").trim();
+    if (!text) return "";
+    text = text
+      .replace(/MPEG\s*audio\s*layer\s*3|layer\s*iii/gi, "MP3")
+      .replace(/MPEG\s*audio\s*layer\s*2|layer\s*ii\b/gi, "MP2")
+      .replace(/he-?aac/gi, "AAC")
+      .replace(/Dolby\s*Digital\s*Plus/gi, "DDP")
+      .replace(/Dolby\s*Digital/gi, "DD")
+      .replace(/DTS[- ]HD[ -]Master\s*Audio|DTS[- ]HD[ -]MA/gi, "DTS-HD.MA")
+      .replace(/Windows\s*Media\s*Audio/gi, "WMA");
+    if (text.includes("(")) text = text.replace(/\s*\([^)]*\)/g, "");
+    return text.replace(/\s{2,}/g, " ").trim();
+  };
   const basename = (path) => String(path || "").split("/").pop() || path;
   const dirname = (path) => {
     const parts = String(path || "").split("/");
@@ -1812,7 +1828,7 @@
     if (hdr.display) badges.push(`<span class="badge ${hdr.dolby_vision ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
     if (video.bit_depth) badges.push(`<span class="badge">${esc(video.bit_depth)}bit</span>`);
     if (video.fps_text || video.fps) badges.push(`<span class="badge">${esc(fpsTag(video.fps_text || video.fps))}</span>`);
-    if (bestAudio.label) badges.push(`<span class="badge audio">${esc(bestAudio.label)}</span>`);
+    if (bestAudio.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(bestAudio.label))}</span>`);
     if (match && (match.platforms || []).length) badges.push(`<span class="badge web" title="TMDB 播放平台">${esc(match.platforms.join(" / "))}</span>`);
     if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
     if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
@@ -2780,7 +2796,7 @@
     if (video.codec_short || video.codec) badges.push(`<span class="badge codec">${esc(video.codec_short || video.codec)}</span>`);
     if (sourceLabel(release)) badges.push(`<span class="badge src" title="片源，仅展示">${esc(sourceLabel(release))}</span>`);
     if (hdr.display) badges.push(`<span class="badge ${dv.profile ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
-    if (best && best.label) badges.push(`<span class="badge audio">${esc(best.label)}</span>`);
+    if (best && best.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(best.label))}</span>`);
     if (media.audio_vivid && !hasVividTrack) badges.push(`<span class="badge audio">Audio Vivid</span>`);
     if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
     if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
@@ -2851,7 +2867,7 @@
       return `<tr>
         <td>${index + 1}</td>
         <td>${esc(audio.codec_display || audio.codec)}</td>
-        <td>${esc(audio.label || "")}</td>
+        <td>${esc(shortAudioLabel(audio.label))}</td>
         <td>${esc(audio.channel_layout || audio.channels || "")}</td>
         <td>${esc(langName(audio.language))}</td>
         <td>${fmtBitrate(audio.bitrate)}</td>

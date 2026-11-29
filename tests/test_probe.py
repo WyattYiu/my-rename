@@ -309,3 +309,13 @@ def test_dolby_vision_profile8_with_hdr10_plus():
     assert info.video.hdr.hdr10_plus is True
     assert info.video.hdr.label == "DV P8.HDR10+"
     assert "HDR10+" in info.video.hdr.display
+
+def test_unknown_audio_codec_falls_back_to_short_tag():
+    from app.probe.merge import _audio_codec
+
+    codec, display, _profile, _atmos, _dtsx, _vivid = _audio_codec(
+        {"codec_name": "mp2", "codec_long_name": "MP2 (MPEG audio layer 2)", "profile": "Layer 2"},
+        {"Format": "MPEG Audio"},
+    )
+    assert codec == "MP2"
+    assert display == "MP2"

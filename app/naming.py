@@ -621,6 +621,44 @@ def _season_episode(
 _COMMON_FPS = (24, 25, 30, 48, 50, 60, 100, 120)
 
 
+# Verbose engine codec names -> industry-standard short tags.  Applied at
+# render time so probe results cached before the mapping still produce
+# readable filenames without a re-probe.
+_AUDIO_TAG_PATTERNS = [
+    (re.compile(r"mpeg\s*audio\s*layer\s*3|layer\s*iii", re.I), "MP3"),
+    (re.compile(r"mpeg\s*audio\s*layer\s*2|layer\s*ii\b", re.I), "MP2"),
+    (re.compile(r"he-?aac", re.I), "AAC"),
+    (re.compile(r"dolby\s*digital\s*plus", re.I), "DDP"),
+    (re.compile(r"dolby\s*digital(\s*ac-3)?", re.I), "DD"),
+    (re.compile(r"dts[- ]hd[ -]master\s*audio|dts[- ]hd[ -]ma", re.I), "DTS-HD.MA"),
+    (re.compile(r"windows\s*media\s*audio", re.I), "WMA"),
+]
+
+
+def normalize_audio_label(label: Any) -> str:
+    """Collapse verbose codec names in an audio label to common short tags.
+
+    "MP2 (MPEG audio layer 2).2.0" -> "MP2.2.0"; known verbose names are
+    mapped ("MPEG Audio Layer 3" -> "MP3").  Everything else is kept as is.
+    """
+    text = str(label or "").strip()
+    if not text:
+        return ""
+    for pattern, tag in _AUDIO_TAG_PATTERNS:
+        text = pattern.sub(tag, text)
+    if "(" in text:
+        text = re.sub(r"\s*\([^)]*\)", "", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def normalize_display_value(value: Any) -> str:
+    """Strip parenthetical notes from engine strings used in filenames."""
+    text = str(value or "").strip()
+    if "(" not in text:
+        return text
+    return re.sub(r"\s*\([^)]*\)", "", text).strip() or text
+
+
 def _fps_tag(value: Any) -> str:
     """Use a familiar integer FPS token instead of 23.976/29.97/59.94."""
     try:
@@ -703,7 +741,7 @@ def build_context(
     dv = _get(hdr, "dolby_vision") or {}
     dv_profile = _get(dv, "profile") or ""
 
-    audio_label = _get(best_audio, "label") or ""
+    audio_label = normalize_audio_label(_get(best_audio, "label") or "")
 
     # These are release-name concepts, not media metadata.  They are shown in
     # the UI as reference but deliberately excluded from the output name.
@@ -729,13 +767,13 @@ def build_context(
         web = None
 
     fps = _get(video, "fps_text") or ""
-    video_codec = _get(video, "codec") or ""
-    video_short = _get(video, "codec_short") or ""
+    video_codec = normalize_display_value(_get(video, "codec") or "")
+    video_short = normalize_display_value(_get(video, "codec_short") or "")
     bit_depth = _get(video, "bit_depth") or ""
     width = _get(video, "width") or ""
     height = _get(video, "height") or ""
     container = _get(media, "container") or ""
-    audio_codec = _get(best_audio, "codec") or ""
+    audio_codec = normalize_audio_label(_get(best_audio, "codec") or "")
     audio_channels = _get(best_audio, "channel_layout") or ""
     audio_lang = _get(best_audio, "language") or ""
     if _get(media, "audio_vivid") and not any(
@@ -788,7 +826,7 @@ def build_context(
         "videoFormat": resolution,
         "videoCodec": video_short,
         "dolbyVision": dv_profile,
-        "effect": _get(hdr, "display") or "",
+        "effect": normalize_display_value(_get(hdr, "display") or ""),
         "bitDepth": bit_depth_tag,
         "fps": fps,
         "audioCodec": audio_codec,
@@ -807,7 +845,7 @@ def build_context(
         "video_codec_short": video_short,
         "bit_depth": bit_depth,
         "hdr": hdr_label,
-        "hdr_display": _get(hdr, "display") or "",
+        "hdr_display": normalize_display_value(_get(hdr, "display") or ""),
         "dv_profile": dv_profile,
         "audio": audio_label,
         "audio_codec": audio_codec,
