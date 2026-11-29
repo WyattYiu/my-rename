@@ -183,3 +183,27 @@ def test_ultra_hd_is_not_part_of_title():
     )
     assert parsed.title == "群体"
     assert parsed.year == 2026
+
+
+@pytest.mark.parametrize(
+    "name,title,resolution",
+    [
+        # 960p 等非标准分辨率也必须截断标题，否则 TMDB 搜索词混入分辨率。
+        ("齐天大圣孙悟空.2002.S01E02.960p.H.264.8bit.30fps.AAC-TVB Jade.mp4", "齐天大圣孙悟空", "960p"),
+        ("Some.Show.S01E01.540p.WEB-DL.H.264.AAC.mkv", "Some Show", "540p"),
+        ("Some.Show.S01E01.1440p.WEB-DL.H.265.AAC.mkv", "Some Show", "1440p"),
+    ],
+)
+def test_non_standard_resolution_not_part_of_title(name, title, resolution):
+    parsed = parse_release_name(name)
+    assert parsed.title == title
+    assert parsed.resolution_hint == resolution
+
+
+def test_non_standard_resolution_keeps_year_and_episode():
+    parsed = parse_release_name(
+        "齐天大圣孙悟空.2002.S01E02.960p.H.264.8bit.30fps.AAC-TVB Jade.mp4"
+    )
+    assert parsed.year == 2002
+    assert parsed.season == 1
+    assert parsed.episode == 2

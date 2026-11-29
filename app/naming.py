@@ -16,7 +16,7 @@ from .websource import canonical_web_source, detect_web_source, resolve_web_sour
 # ---------------------------------------------------------------------------
 
 _RESOLUTION_RE = re.compile(
-    r"(?i)(?<![a-z0-9])(2160p|1080p|1080i|720p|576p|480p|4k|uhd|ultra[ ._-]?hd)(?![a-z0-9])"
+    r"(?i)(?<![a-z0-9])(2160p|1080p|1080i|720p|576p|480p|4k|uhd|ultra[ ._-]?hd|\d{3,4}[pi])(?![a-z0-9])"
 )
 
 _SOURCE_TOKENS = {
@@ -78,7 +78,7 @@ _TECH_TOKENS = {
 # Everything that terminates the "title" part of a release name.
 _META_RE = re.compile(
     r"(?i)(?<![a-z0-9])(" 
-    r"2160p|1080p|1080i|720p|576p|480p|4k|uhd|ultra[.\s_-]?hd|"
+    r"2160p|1080p|1080i|720p|576p|480p|4k|uhd|ultra[.\s_-]?hd|\d{3,4}[pi]|"
     r"remux|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|hdrip|sdtv|tvrip|"
     r"x264|x265|h[._]?264|h[._]?265|hevc|avc|av1|vp9|"
     r"dolby[.\s_-]?vision|dovi|dv|hdr10\+|hdr10plus|hdr10|hdr[.\s_-]?vivid|hdrvivid|vivid|hlg|hdr|"
@@ -183,7 +183,7 @@ def _is_technical(token: str) -> bool:
     key = re.sub(r"[\[\](){}]", "", key)
     if key in _TECH_TOKENS:
         return True
-    if re.fullmatch(r"\d+(?:\.\d+)?(?:ch|bit|fps)?", key):
+    if re.fullmatch(r"\d+(?:\.\d+)?(?:ch|bit|fps|[pi])?", key):
         return True
     if any(part in key for part in ("x264", "x265", "h264", "h265", "hevc", "avc")):
         return True
