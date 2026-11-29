@@ -257,3 +257,30 @@ def test_ascii_translation_falls_back_to_chinese_alias():
     client = Fake("token", language="zh-CN", fallback_language="zh-SG")
     match = client.enrich(TMDBMatch(tmdb_id=46052, media_type="tv", title="Doctor X"))
     assert match.title == "Doctor X：外科医生·大门未知子"
+
+
+def test_alias_empty_keeps_zh_cn_translation_not_original():
+    """别名无中文时，最后兜底保留 zh-CN 翻译标题（而非日文原名）。
+
+    优先级：中文主标题 > 次要语言中文 > 地区别名 > zh-CN 翻译 > 原始标题。
+    """
+    from app.models import TMDBMatch
+
+    class Fake(TMDBClient):
+        def details(self, tmdb_id, media_type, *, language=None):
+            return {
+                "id": tmdb_id,
+                "title": "Doctor X",              # zh-CN 翻译（纯 ASCII）
+                "original_title": "ドクターX",      # 日文原名
+                "first_air_date": "2012-10-18", "overview": "",
+                "external_ids": {}, "networks": [], "genres": [],
+                "origin_country": ["JP"], "type": "Scripted",
+            }
+
+        def alternative_titles(self, tmdb_id, media_type):
+            return {"results": [{"iso_3166_1": "US", "title": "Doctor X US"}]}
+
+    client = Fake("token", language="zh-CN", fallback_language="zh-SG")
+    match = client.enrich(TMDBMatch(tmdb_id=46052, media_type="tv", title="Doctor X"))
+    assert match.title == "Doctor X"
+    assert match.title != "ドクターX"
