@@ -284,3 +284,32 @@ def test_alias_empty_keeps_zh_cn_translation_not_original():
     match = client.enrich(TMDBMatch(tmdb_id=46052, media_type="tv", title="Doctor X"))
     assert match.title == "Doctor X"
     assert match.title != "ドクターX"
+
+
+def test_korean_title_falls_back_to_chinese_alias():
+    """韩文原题（谚文，无汉字）+ CN 别名 → 中文标题。
+
+    回归案例：暴风圈 (TMDB 223326, 북극성)，别名 CN=暴风圈。
+    """
+    from app.models import TMDBMatch
+
+    class Fake(TMDBClient):
+        def details(self, tmdb_id, media_type, *, language=None):
+            return {
+                "id": tmdb_id, "title": "북극성", "original_title": "북극성",
+                "first_air_date": "2025-06-25", "overview": "",
+                "external_ids": {}, "networks": [], "genres": [],
+                "origin_country": ["KR"], "type": "Scripted",
+            }
+
+        def alternative_titles(self, tmdb_id, media_type):
+            return {"results": [
+                {"iso_3166_1": "US", "title": "Polaris"},
+                {"iso_3166_1": "FR", "title": "Tempest"},
+                {"iso_3166_1": "CN", "title": "暴风圈"},
+            ]}
+
+    client = Fake("token", language="zh-CN", fallback_language="zh-SG")
+    match = client.enrich(TMDBMatch(tmdb_id=223326, media_type="tv", title="북극성"))
+    assert match.title == "暴风圈"
+    assert not __import__("app.tmdb", fromlist=["is_chinese_title"]).is_chinese_title("북극성")
