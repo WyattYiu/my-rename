@@ -127,13 +127,18 @@ def _proposed_folder(
         return ""
     try:
         from .renamer import _organize_target_dir
+        # TMDB is authoritative for movie vs TV.  A filename without SxxEyy can
+        # parse as a movie, but the match (e.g. a variety show) is still TV and
+        # must use the TV category rules.
+        media_type = _get(match, "media_type") or parsed.media_type
         context = build_context(
             parsed, media, match,
             include_tmdb_tag=bool(settings.data["include_tmdb_tag"]),
             allow_release_tags=bool(settings.data.get("allow_release_tags")),
+            media_type=media_type,
         )
         target_dir, _, error = _organize_target_dir(
-            source_path, settings, context, parsed.media_type, target_root,
+            source_path, settings, context, media_type, target_root,
         )
         return "" if error else target_dir
     except Exception:
@@ -205,7 +210,8 @@ def _proposed_name(
     # Do not fall back to the filename; show "needs match" instead.
     if match is None:
         return ""
-    template = settings.template_for(parsed.media_type, "file", mode=mode)
+    media_type = _get(match, "media_type") or parsed.media_type
+    template = settings.template_for(media_type, "file", mode=mode)
     try:
         context = build_context(
             parsed,
@@ -213,6 +219,7 @@ def _proposed_name(
             match,
             include_tmdb_tag=bool(settings.data["include_tmdb_tag"]),
             allow_release_tags=bool(settings.data.get("allow_release_tags")),
+            media_type=media_type,
         )
         if not context.get("title"):
             return ""

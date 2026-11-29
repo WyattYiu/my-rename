@@ -148,3 +148,12 @@ def test_common_fps_tags_round_to_integer():
     assert _fps_tag(59.94) == "60fps"
     assert _fps_tag(25) == "25fps"
     assert _fps_tag(23.0) == "23fps"
+
+
+def test_build_context_exposes_show_type():
+    context = build_context(
+        {"media_type": "tv", "season": 1, "episode": 1},
+        {},
+        {"title": "奖门人", "media_type": "tv", "show_type": "Reality"},
+    )
+    assert context["show_type"] == "Reality"

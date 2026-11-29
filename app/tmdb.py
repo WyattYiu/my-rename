@@ -30,6 +30,18 @@ def _normalize_title(value: str) -> str:
     return value.strip()
 
 
+def _genre_ids(values) -> list[int]:
+    result: list[int] = []
+    for value in values or []:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number not in result:
+            result.append(number)
+    return result
+
+
 def title_similarity(a: str, b: str) -> float:
     a_norm = _normalize_title(a)
     b_norm = _normalize_title(b)
@@ -257,8 +269,11 @@ class TMDBClient:
             overview=(item.get("overview") or "")[:1200],
             popularity=float(item.get("popularity") or 0),
             vote_average=float(item.get("vote_average") or 0),
+            genres=[str(name) for name in (item.get("genres") or []) if str(name)],
+            genre_ids=_genre_ids(item.get("genre_ids")),
             origin_country=[str(code) for code in (item.get("origin_country") or [])],
             original_language=str(item.get("original_language") or ""),
+            show_type=str(item.get("type") or "") if media_type == "tv" else "",
         )
 
     def search_matches(
@@ -428,6 +443,7 @@ class TMDBClient:
             vote_average=float(data.get("vote_average") or 0),
             imdb_id=(data.get("external_ids") or {}).get("imdb_id") or "",
             genres=[str(g.get("name") or "") for g in (data.get("genres") or []) if g.get("name")],
+            genre_ids=_genre_ids([g.get("id") for g in (data.get("genres") or [])]),
             origin_country=[str(c) for c in (data.get("origin_country") or [])],
             production_countries=[
                 str(c.get("iso_3166_1") or "")
@@ -436,6 +452,7 @@ class TMDBClient:
             ],
             original_language=str(data.get("original_language") or ""),
             platforms=self._platforms(data),
+            show_type=str(data.get("type") or "") if media_type == "tv" else "",
         )
 
     def _fallback_title(self, tmdb_id: int, media_type: str, primary_title: str) -> str:
@@ -487,6 +504,9 @@ class TMDBClient:
             for genre in (data.get("genres") or [])
             if genre.get("name")
         ]
+        match.genre_ids = _genre_ids(
+            [genre.get("id") for genre in (data.get("genres") or [])]
+        ) or match.genre_ids
         match.origin_country = [str(code) for code in (data.get("origin_country") or [])]
         match.production_countries = [
             str(country.get("iso_3166_1") or "")
@@ -494,6 +514,7 @@ class TMDBClient:
             if country.get("iso_3166_1")
         ]
         match.original_language = str(data.get("original_language") or match.original_language)
+        match.show_type = str(data.get("type") or match.show_type) if match.media_type == "tv" else ""
         match.platforms = self._platforms(data)
         if match.media_type == "tv" and season and episode:
             try:

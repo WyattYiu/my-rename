@@ -17,7 +17,7 @@ my-rename 面向「NAS 上已经跑着 CloudDrive2」的场景：扫描、探测
 | --- | --- |
 | CD2 原生 API | `GetSubFiles` 列目录、`GetDownloadUrlPath` 取流探测、`RenameFile` / `MoveFile` / `CreateFolder` 执行整理 |
 | TMDB 匹配 | 电影 / 剧集搜索，中英文标题、年份、类型、热度综合打分；支持手动改匹配、按 TMDB ID 精确匹配 |
-| 双模式 | 原地重命名（只改文件名）与目录整理（按电影 / 剧集分类） |
+| 双模式 | 原地重命名（只改文件名）与目录整理（电影 / 电视剧 / 动漫 / 综艺 / 纪录片 五个一级分类） |
 | 双模板集 | 原地模板与目录整理模板完全独立，都可在设置页编辑 |
 | 媒体探测 | ffprobe + MediaInfo 双引擎；本地探测额外做多帧解码，识别 HDR Vivid / HDR10+ 等动态元数据 |
 | HDR / 音轨 | Dolby Vision P5/P7/P8、HDR10、HDR10+、HLG、HDR Vivid；Atmos、DTS:X、Audio Vivid 等 |
@@ -135,7 +135,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:0.3.18
+wyattyiu/my-rename:0.3.19
 wyattyiu/my-rename:latest
 ```
 
@@ -321,7 +321,6 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
 ```text
 目标目录/
   电影/
-    动画电影/
     韩国电影/
     日本电影/
     港台电影/
@@ -330,36 +329,64 @@ uvicorn app.main:app --host 0.0.0.0 --port 8099
     印度电影/
     泰国电影/
     其他电影/
-  剧集/
-    动画剧/
-    韩剧/
-    日剧/
+  电视剧/
     港台剧/
     国产剧/
-    美剧/
-    泰剧/
+    韩剧/
+    日剧/
+    欧美剧/
     其他剧/
+  动漫/
+    国漫/
+    日漫/
+    欧美动漫/
+    其他动漫/
+  综艺/
+    节目文件夹直接放在这里
+  纪录片/
+    片名文件夹直接放在这里
 ```
 
-分类来自 TMDB 的 `genres`、`origin_country`、`production_countries`、`original_language`，可在设置里关闭二级分类。
+五个一级分类：**电影 / 电视剧 / 动漫 / 综艺 / 纪录片**。其中动漫、综艺、纪录片不区分电影或剧集，统一归到各自的一级分类。
 
-判定规则：
+分类来自 TMDB 的 `genre id`、`genres`、`type`（剧集类型）、`origin_country`、`production_countries`、`original_language`，可在设置里关闭二级分类。优先使用 **genre id**（`16` 动画、`99` 纪录、`10764` 真人秀、`10767` 脱口秀），它与语言无关；`genres` 名称作为兜底，所以 zh-TW / ja-JP / en-US 都能正确识别。
 
-1. `genres` 含「动画 / Animation / Anime」时优先归到动画分类；
-2. 以 `origin_country` 的顺序为准，第一个能识别的国家决定分类（TMDB 通常把主产国放在最前）；
-3. `production_countries` 只在 `origin_country` 缺失时兜底，避免把 `US + CN` 合拍片因为 production 含 CN 而误判成国产；
-4. 例外：粤语片（`original_language = cn`）且 production 含 HK / TW 时归到港台，覆盖 origin 写成 CN / US 的港产片；
-5. 国家信息缺失时按 `original_language` 兜底，仍无法识别则归入「其他」。
+判定规则（按优先级）：
+
+1. 命中纪录（id 99 / 「纪录 / Documentary」）或 TV `type = Documentary` → **纪录片**（电影、剧集、动画纪录片都适用）；
+2. 非纪录片命中动画（id 16 / 「动画 / Animation / Anime」）→ **动漫**，再按国家拆分：`CN / HK / TW` → 国漫，`JP` → 日漫，欧美 → 欧美动漫，其余 → 其他动漫；
+3. 剧集命中真人秀 / 脱口秀（id 10764 / 10767 / 「真人秀 / 脱口秀 / 综艺 / Reality / Talk」）或 TV `type` 为 `Reality / Talk Show / Variety` → **综艺**；`Scripted + 喜剧 + 新闻` 的讽刺/小品节目（如 SNL）也归综艺；
+4. 剧集 `type = News`（纯新闻节目，如新闻联播、60 Minutes）→ **其他剧**，避免混进国产剧 / 欧美剧；
+5. 其余按 `media_type` 分成电影 / 电视剧，再按 `origin_country` 的顺序取第一个能识别的国家：
+   - 电视剧 → 港台剧 / 国产剧 / 韩剧 / 日剧 / 欧美剧，其余 → 其他剧；
+   - 电影 → 港台电影 / 国产电影 / 韩国电影 / 日本电影 / 欧美电影 / 印度电影 / 泰国电影，其余 → 其他电影；
+6. `production_countries` 只在 `origin_country` 缺失时兜底，避免把 `US + CN` 合拍片因为 production 含 CN 而误判成国产；
+7. 例外：粤语片（`original_language = cn`）且 production 含 HK / TW 时归到港台，覆盖 origin 写成 CN / US 的港产片；
+8. 国家信息缺失时按 `original_language` 兜底（`zh-CN` / `en_US` 这类带地区的值也能识别）。
+
+已知限制：TMDB 元数据缺失或类型标错的节目无法只靠规则判断。例如部分颁奖礼只有 `type = Scripted`、没有任何 genre，会被归到欧美剧/国产剧；这类可以在整理前手动改 TMDB 匹配，或整理后手动移动文件夹。
 
 例如：
 
 ```text
-黑衣人（origin US, production CN,US）        → 欧美电影
-无间道风云（origin US, production HK,US）    → 欧美电影
-让子弹飞（origin CN, production CN,HK, zh）  → 国产电影
-叶问（origin HK,CN, cn）                     → 港台电影
-霸王别姬（origin CN,HK, zh）                 → 国产电影
-卧虎藏龙（origin HK,TW, zh）                 → 港台电影
+黑衣人（origin US, production CN,US）        → 电影/欧美电影
+让子弹飞（origin CN, production CN,HK, zh）  → 电影/国产电影
+叶问（origin HK,CN, cn）                     → 电影/港台电影
+徒手攀岩（genres 纪录, US）                  → 纪录片
+和巴什尔跳华尔兹（genres 动画+纪录, IL/FR）  → 纪录片
+秦时明月（genres 动画, CN）                  → 动漫/国漫
+火影忍者（genres 动画, JP）                  → 动漫/日漫
+瑞克和莫蒂（genres 动画, US）                → 动漫/欧美动漫
+奖门人（genres 真人秀, type Reality, HK）    → 综艺
+康熙来了（genres 脱口秀, type Talk Show, TW）→ 综艺
+Running Man（genres 真人秀, KR）             → 综艺
+舌尖上的中国（genres 纪录, type Documentary）→ 纪录片
+地球脉动（genres 纪录, type Miniseries, GB） → 纪录片
+守护解放西（genres 真人秀/纪录, CN）         → 纪录片
+老友记（genres 喜剧, type Scripted, US）     → 电视剧/欧美剧
+周六夜现场（type Scripted, 喜剧+新闻, US）   → 综艺
+新闻联播（type News, CN）                    → 电视剧/其他剧
+60 Minutes（type News, US）                  → 电视剧/其他剧
 ```
 
 ---

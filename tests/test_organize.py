@@ -139,7 +139,7 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
 @pytest.mark.parametrize(
     ("context", "media_type", "expected"),
     [
-        # 基本国家/地区
+        # 电影：国家/地区基础分类
         ({"origin_country": ["US"]}, "movie", ["电影", "欧美电影"]),
         ({"origin_country": ["GB"]}, "movie", ["电影", "欧美电影"]),
         ({"origin_country": ["FR"]}, "movie", ["电影", "欧美电影"]),
@@ -152,11 +152,15 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
         ({"origin_country": ["IN"]}, "movie", ["电影", "印度电影"]),
         ({"origin_country": ["TH"]}, "movie", ["电影", "泰国电影"]),
         ({"origin_country": ["SG"]}, "movie", ["电影", "其他电影"]),
-        # 动画优先
-        ({"genres": ["动画"], "origin_country": ["CN"]}, "movie", ["电影", "动画电影"]),
-        ({"genres": ["Animation"], "origin_country": ["JP"]}, "movie", ["电影", "动画电影"]),
-        ({"genres": ["动画"], "origin_country": ["CN"]}, "tv", ["剧集", "动画剧"]),
-        # 合拍片：origin 为主，production 不能把美国片拉成国产
+        # 动漫 / 纪录片提升为一级分类；动画优先于纪录片
+        ({"genres": ["动画"], "origin_country": ["CN"]}, "movie", ["动漫", "国漫"]),
+        ({"genres": ["Animation"], "origin_country": ["JP"]}, "movie", ["动漫", "日漫"]),
+        ({"genres": ["动画"], "origin_country": ["US"]}, "movie", ["动漫", "欧美动漫"]),
+        ({"genres": ["动画"], "origin_country": ["KR"]}, "movie", ["动漫", "其他动漫"]),
+        ({"genres": ["纪录"], "origin_country": ["CN"]}, "movie", ["纪录片"]),
+        ({"genres": ["纪录", "冒险"], "origin_country": ["US"]}, "movie", ["纪录片"]),
+        ({"genres": ["动画", "纪录"], "origin_country": ["JP"]}, "movie", ["纪录片"]),
+        # 电影：合拍片 origin 为主
         (
             {"origin_country": ["US"], "production_countries": ["CN", "US"]},
             "movie", ["电影", "欧美电影"],
@@ -171,7 +175,7 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
              "original_language": "zh"},
             "movie", ["电影", "国产电影"],
         ),
-        # 粤语港产片：即使 origin 写成 CN/US，也归港台
+        # 电影：粤语港产片，即使 origin 写成 CN/US 也归港台
         (
             {"origin_country": ["CN"], "production_countries": ["HK"],
              "original_language": "cn"},
@@ -187,7 +191,7 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
              "original_language": "cn"},
             "movie", ["电影", "港台电影"],
         ),
-        # 多 origin 按 TMDB 顺序：第一个为主产国
+        # 电影：多 origin 按 TMDB 顺序
         ({"origin_country": ["HK", "CN"]}, "movie", ["电影", "港台电影"]),
         ({"origin_country": ["CN", "HK"]}, "movie", ["电影", "国产电影"]),
         ({"origin_country": ["HK", "TW"]}, "movie", ["电影", "港台电影"]),
@@ -196,7 +200,7 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
             "movie", ["电影", "港台电影"],
         ),
         ({"origin_country": ["HK"], "production_countries": ["US"]}, "movie", ["电影", "港台电影"]),
-        # origin 缺失时才使用 production
+        # 电影：origin 缺失时才使用 production
         ({"production_countries": ["CN"]}, "movie", ["电影", "国产电影"]),
         ({"production_countries": ["HK"]}, "movie", ["电影", "港台电影"]),
         (
@@ -207,7 +211,7 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
             {"production_countries": ["CN", "HK"], "original_language": "cn"},
             "movie", ["电影", "港台电影"],
         ),
-        # 国家缺失时按 original_language 兜底
+        # 电影：国家缺失时按 original_language 兜底
         ({"original_language": "zh"}, "movie", ["电影", "国产电影"]),
         ({"original_language": "cn"}, "movie", ["电影", "港台电影"]),
         ({"original_language": "en"}, "movie", ["电影", "欧美电影"]),
@@ -216,35 +220,215 @@ def test_plan_supports_mixed_modes_per_item(tmp_path: Path):
         ({"original_language": "ja"}, "movie", ["电影", "日本电影"]),
         ({"original_language": "th"}, "movie", ["电影", "泰国电影"]),
         ({}, "movie", ["电影", "其他电影"]),
-        # 剧集
-        ({"origin_country": ["US"]}, "tv", ["剧集", "美剧"]),
-        ({"origin_country": ["GB"]}, "tv", ["剧集", "美剧"]),
-        ({"origin_country": ["FR"]}, "tv", ["剧集", "美剧"]),
-        ({"origin_country": ["KR"]}, "tv", ["剧集", "韩剧"]),
-        ({"origin_country": ["JP"]}, "tv", ["剧集", "日剧"]),
-        ({"origin_country": ["HK"]}, "tv", ["剧集", "港台剧"]),
-        ({"origin_country": ["TW"]}, "tv", ["剧集", "港台剧"]),
-        ({"origin_country": ["CN"]}, "tv", ["剧集", "国产剧"]),
-        ({"origin_country": ["TH"]}, "tv", ["剧集", "泰剧"]),
-        ({"origin_country": ["IN"]}, "tv", ["剧集", "其他剧"]),
+        # 剧集：国家/地区基础分类，其余归入其他剧
+        ({"origin_country": ["US"]}, "tv", ["电视剧", "欧美剧"]),
+        ({"origin_country": ["GB"]}, "tv", ["电视剧", "欧美剧"]),
+        ({"origin_country": ["FR"]}, "tv", ["电视剧", "欧美剧"]),
+        ({"origin_country": ["KR"]}, "tv", ["电视剧", "韩剧"]),
+        ({"origin_country": ["JP"]}, "tv", ["电视剧", "日剧"]),
+        ({"origin_country": ["HK"]}, "tv", ["电视剧", "港台剧"]),
+        ({"origin_country": ["TW"]}, "tv", ["电视剧", "港台剧"]),
+        ({"origin_country": ["CN"]}, "tv", ["电视剧", "国产剧"]),
+        ({"origin_country": ["TH"]}, "tv", ["电视剧", "其他剧"]),
+        ({"origin_country": ["IN"]}, "tv", ["电视剧", "其他剧"]),
+        ({"origin_country": ["SG"]}, "tv", ["电视剧", "其他剧"]),
+        # 动漫：一级分类，按国家拆成国漫/日漫/欧美动漫/其他动漫
+        ({"genres": ["动画"], "origin_country": ["CN"]}, "tv", ["动漫", "国漫"]),
+        ({"genres": ["动画"], "origin_country": ["HK"]}, "tv", ["动漫", "国漫"]),
+        ({"genres": ["动画"], "origin_country": ["TW"]}, "tv", ["动漫", "国漫"]),
+        ({"genres": ["动画"], "origin_country": ["JP"]}, "tv", ["动漫", "日漫"]),
+        ({"genres": ["动画"], "origin_country": ["US"]}, "tv", ["动漫", "欧美动漫"]),
+        ({"genres": ["Animation"], "origin_country": ["GB"]}, "tv", ["动漫", "欧美动漫"]),
+        ({"genres": ["动画"], "origin_country": ["KR"]}, "tv", ["动漫", "其他动漫"]),
+        ({"genres": ["动画"], "origin_country": ["SG"]}, "tv", ["动漫", "其他动漫"]),
+        ({"genres": ["动画"], "original_language": "zh"}, "tv", ["动漫", "国漫"]),
+        # 剧集：综艺（真人秀/脱口秀），一级分类，不再按国家分
+        ({"genres": ["真人秀"], "origin_country": ["HK"]}, "tv", ["综艺"]),
+        ({"genres": ["脱口秀"], "origin_country": ["TW"]}, "tv", ["综艺"]),
+        ({"genres": ["真人秀"], "origin_country": ["CN"]}, "tv", ["综艺"]),
+        ({"genres": ["Reality"], "origin_country": ["KR"]}, "tv", ["综艺"]),
+        ({"genres": ["Talk"], "origin_country": ["US"]}, "tv", ["综艺"]),
+        ({"show_type": "Reality", "origin_country": ["JP"]}, "tv", ["综艺"]),
+        ({"show_type": "Talk Show", "origin_country": ["GB"]}, "tv", ["综艺"]),
+        # 剧集：纪录片，一级分类，优先于综艺
+        ({"genres": ["纪录"], "origin_country": ["CN"]}, "tv", ["纪录片"]),
+        ({"genres": ["纪录"], "origin_country": ["GB"]}, "tv", ["纪录片"]),
+        ({"genres": ["纪录"], "origin_country": ["HK"]}, "tv", ["纪录片"]),
+        ({"show_type": "Documentary", "origin_country": ["US"]}, "tv", ["纪录片"]),
+        (
+            {"genres": ["真人秀", "纪录"], "show_type": "Reality",
+             "origin_country": ["CN"]},
+            "tv", ["纪录片"],
+        ),
+        # 动画优先于纪录片
+        ({"genres": ["动画", "纪录"], "origin_country": ["JP"]}, "tv", ["纪录片"]),
+        # 剧集：合拍片 origin 为主
         (
             {"origin_country": ["CN"], "production_countries": ["HK"],
              "original_language": "cn"},
-            "tv", ["剧集", "港台剧"],
+            "tv", ["电视剧", "港台剧"],
         ),
         (
             {"origin_country": ["CN"], "production_countries": ["CN", "HK"],
              "original_language": "zh"},
-            "tv", ["剧集", "国产剧"],
+            "tv", ["电视剧", "国产剧"],
         ),
         (
             {"origin_country": ["US"], "production_countries": ["HK", "US"],
              "original_language": "en"},
-            "tv", ["剧集", "美剧"],
+            "tv", ["电视剧", "欧美剧"],
         ),
-        ({"original_language": "zh"}, "tv", ["剧集", "国产剧"]),
+        # 剧集：origin 缺失时才使用 production
+        ({"production_countries": ["HK"]}, "tv", ["电视剧", "港台剧"]),
+        (
+            {"production_countries": ["CN", "HK"], "original_language": "cn"},
+            "tv", ["电视剧", "港台剧"],
+        ),
+        # 剧集：国家缺失时按 original_language 兜底
+        ({"original_language": "zh"}, "tv", ["电视剧", "国产剧"]),
+        ({"original_language": "cn"}, "tv", ["电视剧", "港台剧"]),
+        ({"original_language": "en"}, "tv", ["电视剧", "欧美剧"]),
+        ({"original_language": "ko"}, "tv", ["电视剧", "韩剧"]),
+        ({"original_language": "ja"}, "tv", ["电视剧", "日剧"]),
+        ({"original_language": "th"}, "tv", ["电视剧", "其他剧"]),
+        ({}, "tv", ["电视剧", "其他剧"]),
+        # 语言无关：TMDB genre id 优先于本地化 genre 名称
+        ({"genre_ids": [16], "origin_country": ["CN"]}, "tv", ["动漫", "国漫"]),
+        ({"genre_ids": [16], "origin_country": ["JP"]}, "movie", ["动漫", "日漫"]),
+        ({"genre_ids": [16, 99], "origin_country": ["CN"]}, "tv", ["纪录片"]),
+        ({"genre_ids": [99], "origin_country": ["US"]}, "movie", ["纪录片"]),
+        ({"genre_ids": [99], "origin_country": ["JP"]}, "tv", ["纪录片"]),
+        ({"genre_ids": [10764], "origin_country": ["KR"]}, "tv", ["综艺"]),
+        ({"genre_ids": [10767], "origin_country": ["US"]}, "tv", ["综艺"]),
+        ({"genre_ids": [10764, 99], "origin_country": ["CN"]}, "tv", ["纪录片"]),
+        # 非中/英语言下 genre 名称是本地化的，靠 id 仍能命中
+        (
+            {"genres": ["アニメ"], "genre_ids": [16], "origin_country": ["JP"]},
+            "tv", ["动漫", "日漫"],
+        ),
+        (
+            {"genres": ["ドキュメンタリー"], "genre_ids": [99], "origin_country": ["JP"]},
+            "tv", ["纪录片"],
+        ),
+        (
+            {"genres": ["リアリティ"], "genre_ids": [10764], "origin_country": ["JP"]},
+            "tv", ["综艺"],
+        ),
+        # 后端字段可能是字符串，也要能解析
+        ({"genre_ids": ["16"], "origin_country": ["CN"]}, "tv", ["动漫", "国漫"]),
     ],
 )
 def test_category_matrix(context, media_type, expected):
     from app.renamer import _category_parts
     assert _category_parts(context, media_type) == expected
+
+
+def test_proposed_folder_uses_tmdb_media_type(tmp_path: Path):
+    """A filename parsed as a movie must still use TV rules when TMDB says TV."""
+    from app.models import ParsedRelease, TMDBMatch
+    from app.scanner import _proposed_folder
+
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    parsed = ParsedRelease(raw_name="奖门人.2013.mkv", media_type="movie")
+    match = TMDBMatch(
+        tmdb_id=56048,
+        media_type="tv",
+        title="奖门人",
+        year=2013,
+        genres=["真人秀"],
+        genre_ids=[10764],
+        origin_country=["HK"],
+        show_type="Reality",
+    )
+    folder = _proposed_folder(
+        settings, parsed, None, match, str(root / "奖门人.2013.mkv"), str(root),
+    )
+    assert folder.endswith("综艺/奖门人 (2013)")
+
+
+@pytest.mark.parametrize(
+    ("context", "expected"),
+    [
+        ({"show_type": "News", "origin_country": ["CN"]}, ["电视剧", "其他剧"]),
+        ({"show_type": "News", "genres": ["新闻"], "origin_country": ["US"]}, ["电视剧", "其他剧"]),
+        # 纪录片优先于新闻
+        ({"show_type": "News", "genres": ["纪录"], "origin_country": ["CN"]}, ["纪录片"]),
+        # 综艺优先于新闻
+        ({"show_type": "News", "genres": ["脱口秀"], "origin_country": ["US"]}, ["综艺"]),
+    ],
+)
+def test_news_falls_back_to_other_drama(context, expected):
+    from app.renamer import _category_parts
+    assert _category_parts(context, "tv") == expected
+
+
+@pytest.mark.parametrize(
+    ("context", "media_type", "expected"),
+    [
+        ({"origin_country": "US"}, "movie", ["电影", "欧美电影"]),
+        ({"origin_country": "HK,CN"}, "tv", ["电视剧", "港台剧"]),
+        ({"genres": "动画", "origin_country": ["CN"]}, "tv", ["动漫", "国漫"]),
+        ({"genre_ids": "16,99", "origin_country": ["CN"]}, "tv", ["纪录片"]),
+        ({"original_language": "zh-CN"}, "movie", ["电影", "国产电影"]),
+        ({"original_language": "en-US"}, "tv", ["电视剧", "欧美剧"]),
+        ({"original_language": "cn-HK"}, "tv", ["电视剧", "港台剧"]),
+        ({"original_language": "yue"}, "tv", ["电视剧", "港台剧"]),
+    ],
+)
+def test_category_input_normalization(context, media_type, expected):
+    from app.renamer import _category_parts
+    assert _category_parts(context, media_type) == expected
+
+
+@pytest.mark.parametrize(
+    ("context", "expected"),
+    [
+        # SNL 这类 Scripted + 喜剧 + 新闻 的讽刺/小品节目归综艺
+        ({"show_type": "Scripted", "genre_ids": [35, 10763], "origin_country": ["US"]}, ["综艺"]),
+        # 普通喜剧剧集、剧情剧集不受影响
+        ({"show_type": "Scripted", "genre_ids": [35], "origin_country": ["US"]}, ["电视剧", "欧美剧"]),
+        ({"show_type": "Scripted", "genre_ids": [18], "origin_country": ["US"]}, ["电视剧", "欧美剧"]),
+        # 纯新闻仍是其他剧
+        ({"show_type": "News", "genre_ids": [10763], "origin_country": ["US"]}, ["电视剧", "其他剧"]),
+    ],
+)
+def test_scripted_comedy_news_is_variety(context, expected):
+    from app.renamer import _category_parts
+    assert _category_parts(context, "tv") == expected
+
+
+def test_scripted_comedy_news_without_ids():
+    from app.renamer import _category_parts
+    context = {
+        "show_type": "Scripted",
+        "genres": ["喜剧", "新闻"],
+        "origin_country": ["US"],
+    }
+    assert _category_parts(context, "tv") == ["综艺"]
+
+
+def test_match_from_request_tries_both_types_without_media_type():
+    from app.models import TMDBMatch
+    from app.renamer import _match_from_request
+    from app.tmdb import TMDBError
+
+    class FakeTMDB:
+        enabled = True
+
+        def __init__(self):
+            self.calls = []
+
+        def lookup(self, tmdb_id, media_type):
+            self.calls.append(media_type)
+            if media_type == "tv":
+                return TMDBMatch(
+                    tmdb_id=tmdb_id, media_type="tv", title="奖门人", year=1997
+                )
+            raise TMDBError("TMDB 资源不存在（404）")
+
+    fake = FakeTMDB()
+    match, error = _match_from_request({"tmdb_id": 130507}, fake)
+    assert error == ""
+    assert match is not None and match.media_type == "tv"
+    assert fake.calls == ["movie", "tv"]

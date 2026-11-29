@@ -26,6 +26,8 @@
     scanFastRoots: new Set(),
     scanTargetPath: "",
     scanRunning: false,
+    reprobeBusy: false,
+    reprobePaths: new Set(),
     failureReportItems: [],
     appliedPaths: new Set(),
     autoStates: {},
@@ -1588,6 +1590,7 @@
     // Movies stay expanded: one movie can have multiple versions/files.
     const autoCollapsed = !!(type === "剧集" && match && !missingFields.length && (match.score || 0) >= 0.999);
     const rootPath = representative.rootPath || "";
+    const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
     const autoState = state.autoStates[dirname(representative.path)] || null;
     let fileRows = "";
@@ -1640,7 +1643,7 @@
             <div class="badge-row">${badges.join("")}${autoState ? `<span class="badge status ${esc(autoState.status)}">${statusText(autoState.status)}</span>` : (!representative.error ? "" : `<span class="badge err">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
-            ${group.some((item) => item.error) ? `<button class="btn tiny ghost" data-group-action="reprobe">重新探测</button>` : ""}
+            ${group.some((item) => item.error) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
             <button class="btn tiny ghost" data-group-action="match">${type === "剧集" ? "整剧匹配" : "匹配"}</button>
             <button class="btn tiny ghost" data-group-action="media">信息</button>
           </div>
@@ -1665,7 +1668,7 @@
           <div class="file-path-line"><span class="fl-label">原目录：</span><span class="copyable" data-copy="${esc(oldDir)}" data-copy-label="原目录" title="点击复制原目录">${esc(oldDir)}</span><span class="file-time">${item.mtime ? fmtDate(item.mtime) : ""}</span></div>
         </div>
       </td>
-      <td class="col-act">${hideActions ? "" : `${item.error ? `<button class="btn ghost" data-action="reprobe">重探</button>` : ""}<button class="btn ghost" data-action="match">匹配</button><button class="btn ghost" data-action="media">信息</button>`}</td>
+      <td class="col-act">${hideActions ? "" : `${item.error ? `<button class="btn ghost" data-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${state.reprobePaths.has(item.path) ? "探测中…" : "重探"}</button>` : ""}<button class="btn ghost" data-action="match">匹配</button><button class="btn ghost" data-action="media">信息</button>`}</td>
     </tr>`;
   }
 
@@ -1982,29 +1985,62 @@
   }
 
   async function reprobePaths(paths) {
+    const unique = Array.from(new Set(paths || []));
+    if (!unique.length) return toast("没有需要重新探测的文件");
+    if (state.reprobeBusy) return toast("正在重新探测，请稍候");
+    state.reprobeBusy = true;
+    state.reprobePaths = new Set(unique);
     let ok = 0;
-    let failed = 0;
-    for (const path of paths) {
-      const row = state.items.find((entry) => entry.path === path);
-      if (!row) continue;
-      try {
-        const data = await api("/api/probe", { method: "POST", body: { path, refresh: true } });
-        row.media = data.media || {};
-        row.release = data.release || row.release;
-        row.error = "";
-        row.autoStatus = row.match ? "recognized" : "review";
-        await refreshProposed(row);
-        ok += 1;
-      } catch (error) {
-        failed += 1;
+    const failures = [];
+    toast(`开始重新探测 ${unique.length} 个文件…`);
+    renderItems();
+    try {
+      for (let index = 0; index < unique.length; index += 1) {
+        const path = unique[index];
+        const row = state.items.find((entry) => entry.path === path);
+        if (!row) {
+          failures.push({ name: basename(path), error: "文件已不在当前结果中" });
+          continue;
+        }
+        row.autoStatus = "probing";
+        renderItems();
+        try {
+          // The remote probe can take tens of seconds (ffprobe timeout retries);
+          // keep the row in "探测中" until the request actually finishes.
+          const data = await api("/api/probe", { method: "POST", body: { path, refresh: true } });
+          row.media = data.media || {};
+          row.release = data.release || row.release;
+          row.error = "";
+          row.autoStatus = row.match ? "recognized" : "review";
+          await refreshProposed(row);
+          ok += 1;
+          toast(`重新探测 ${index + 1}/${unique.length}：${row.name}`);
+        } catch (error) {
+          row.autoStatus = row.match ? "recognized" : "review";
+          failures.push({ name: row.name, error: error.message || "未知错误" });
+          toast(`重新探测 ${index + 1}/${unique.length} 失败：${error.message || "未知错误"}`, true);
+        }
+        renderItems();
       }
+    } finally {
+      state.reprobeBusy = false;
+      state.reprobePaths.clear();
     }
     const failedPaths = new Set(state.items.filter((item) => item.error).map((item) => dirname(item.path)));
     for (const groupKey of Object.keys(state.autoStates || {})) {
       if (!failedPaths.has(groupKey)) delete state.autoStates[groupKey];
     }
     renderItems();
-    toast(failed ? `重新探测完成：成功 ${ok}，失败 ${failed}` : `重新探测完成：${ok} 个文件`);
+    if (failures.length) {
+      const first = failures[0];
+      const detail = String(first.error || "");
+      toast(
+        `重新探测完成：成功 ${ok}，失败 ${failures.length}。${first.name}：${detail.length > 120 ? detail.slice(0, 120) + "…" : detail}`,
+        true,
+      );
+    } else {
+      toast(`重新探测完成：${ok} 个文件`);
+    }
   }
 
   async function queueConfirmedGroup(paths) {
@@ -2994,10 +3030,13 @@
     const row = (label, value) => `<div class="sample-row"><span>${label}</span><code>${esc(value || "（空）")}</code></div>`;
     $("#sample-inplace").innerHTML = `<div class="sample-title">样例预览（原地重命名）</div>
       ${row("电影", data.movie && data.movie.file)}
-      ${row("剧集", data.tv && data.tv.file)}`;
+      ${row("电视剧", data.tv && data.tv.file)}`;
     $("#sample-organize").innerHTML = `<div class="sample-title">样例预览（目录整理）</div>
       ${row("电影路径", data.organize && data.organize.movie_path)}
-      ${row("剧集路径", data.organize && data.organize.tv_path)}`;
+      ${row("电视剧路径", data.organize && data.organize.tv_path)}
+      ${row("动漫路径", data.organize && data.organize.anime_path)}
+      ${row("综艺路径", data.organize && data.organize.variety_path)}
+      ${row("纪录片路径", data.organize && data.organize.documentary_path)}`;
   }
 
   async function previewTemplates() {

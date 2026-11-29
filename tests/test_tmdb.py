@@ -121,3 +121,30 @@ def test_scan_item_serializes_poster_url():
     data = item.to_dict()
     assert data["match"]["poster_url"].endswith("/w200/x.jpg")
     assert data["candidates"][0]["poster_url"].endswith("/w200/x.jpg")
+
+
+def test_to_match_captures_tv_show_type():
+    client = TMDBClient("fake-token")
+    show = client._to_match(
+        {
+            "id": 130507,
+            "name": "超级无敌奖门人之再战江湖",
+            "type": "Reality",
+            "origin_country": ["HK"],
+        },
+        "tv",
+    )
+    assert show.show_type == "Reality"
+    # Movies never carry a TV show type.
+    movie = client._to_match({"id": 1, "title": "X", "type": "Reality"}, "movie")
+    assert movie.show_type == ""
+
+
+def test_to_match_captures_genre_ids():
+    client = TMDBClient("fake-token")
+    show = client._to_match({"id": 1, "name": "X", "genre_ids": [16, 35]}, "tv")
+    assert show.genre_ids == [16, 35]
+    movie = client._to_match(
+        {"id": 2, "title": "Y", "genre_ids": ["99", "bad", 99]}, "movie"
+    )
+    assert movie.genre_ids == [99]

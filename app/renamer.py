@@ -255,11 +255,21 @@ _LANGUAGE_COUNTRY = {
     "zh": "CN", "cn": "HK", "ko": "KR", "ja": "JP", "en": "US", "th": "TH",
     "fr": "FR", "de": "DE", "es": "ES", "it": "IT", "pt": "PT", "ru": "RU",
     "nl": "NL", "sv": "SE", "da": "DK", "no": "NO", "fi": "FI", "pl": "PL",
-    "cs": "CZ", "el": "GR",
+    "cs": "CZ", "el": "GR", "yue": "HK",
 }
+# TMDB marks variety shows with the Reality / Talk genres, or a Reality /
+# Talk Show / Variety TV type.  Award shows and game shows usually get
+# "真人秀", so genre is the primary signal.
+_VARIETY_GENRE_TOKENS = ("真人秀", "脱口秀", "综艺", "reality", "talk show", "talk", "variety")
+_VARIETY_SHOW_TYPES = {"reality", "talk show", "variety"}
+# TMDB's zh-CN/zh-SG/zh-TW genre name for Documentary is the short "纪录".
+_DOCUMENTARY_GENRE_TOKENS = ("纪录", "documentary")
+_DOCUMENTARY_SHOW_TYPES = {"documentary"}
 
 
 def _country_list(values) -> list[str]:
+    if isinstance(values, str):
+        values = [part for part in re.split(r"[,;/\s]+", values) if part.strip()]
     result: list[str] = []
     for item in values or []:
         code = str(item).strip().upper()
@@ -268,18 +278,91 @@ def _country_list(values) -> list[str]:
     return result
 
 
-def _category_parts(context: dict, media_type: str) -> list[str]:
-    """Return the requested first/second-level organize categories.
+def _is_variety(genre_text: str, show_type: str) -> bool:
+    """True for TV variety / reality / talk shows."""
+    if any(token in genre_text for token in _VARIETY_GENRE_TOKENS):
+        return True
+    return str(show_type or "").strip().casefold() in _VARIETY_SHOW_TYPES
 
+
+def _is_documentary(genre_text: str, show_type: str) -> bool:
+    """True for documentary movies or TV shows."""
+    if any(token in genre_text for token in _DOCUMENTARY_GENRE_TOKENS):
+        return True
+    return str(show_type or "").strip().casefold() in _DOCUMENTARY_SHOW_TYPES
+
+
+def _category_parts(context: dict, media_type: str) -> list[str]:
+    """Return the organize category path parts.
+
+    内容先按类型分到五个一级分类：电影 / 电视剧 / 动漫 / 综艺 / 纪录片。
     ``origin_country`` 的顺序视为 TMDB 的主次顺序（第一个为主产国），因此
     按顺序取第一个可识别的国家，而不是把 origin 与 production 合并后按固定
     优先级判断。production_countries 只在 origin_country 缺失时兜底。
+
+    - 纪录片：纪录 / Documentary（电影、剧集、动画纪录片都适用）
+    - 动漫：CN/HK/TW → 国漫，JP → 日漫，欧美 → 欧美动漫，其余 → 其他动漫
+    - 综艺：剧集的真人秀 / 脱口秀
+    - 电视剧 / 电影：再按国家分类，无法识别归到其他剧 / 其他电影
     """
-    genre_text = " ".join(str(item) for item in (context.get("genres") or [])).casefold()
-    animation = "动画" in genre_text or "animation" in genre_text or "anime" in genre_text
+    raw_genres = context.get("genres") or []
+    if isinstance(raw_genres, str):
+        genre_text = raw_genres.casefold()
+    else:
+        genre_text = " ".join(str(item) for item in raw_genres).casefold()
+    # Genre names are localized by TMDB; IDs are language-independent.  Prefer
+    # the IDs so a zh-TW / ja-JP / ko-KR rule still classifies correctly.
+    genre_ids: set[int] = set()
+    raw_ids = context.get("genre_ids") or []
+    if isinstance(raw_ids, str):
+        raw_ids = [part for part in re.split(r"[,;\s]+", raw_ids) if part.strip()]
+    for value in raw_ids:
+        try:
+            genre_ids.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    show_type = str(context.get("show_type") or "")
+    # Content first: an animated documentary is still a documentary.
+    documentary = 99 in genre_ids or _is_documentary(genre_text, show_type)
+    animation = not documentary and (
+        16 in genre_ids
+        or "动画" in genre_text
+        or "animation" in genre_text
+        or "anime" in genre_text
+    )
+    show_type_key = show_type.strip().casefold()
+    variety = (
+        media_type == "tv"
+        and not animation
+        and not documentary
+        and (
+            10764 in genre_ids
+            or 10767 in genre_ids
+            or _is_variety(genre_text, show_type)
+            # SNL-style sketch/satire shows are typed Scripted but carry both
+            # Comedy and News; TMDB has no Reality/Talk genre for them.
+            or (
+                show_type_key == "scripted"
+                and (35 in genre_ids or "喜剧" in genre_text or "comedy" in genre_text)
+                and (10763 in genre_ids or "新闻" in genre_text or "news" in genre_text)
+            )
+        )
+    )
+    # Pure news programmes are neither dramas nor variety; keep them out of
+    # 国产剧/欧美剧 and let the catch-all bucket hold them.
+    news = (
+        media_type == "tv"
+        and not animation
+        and not documentary
+        and not variety
+        and show_type_key == "news"
+    )
     origin = _country_list(context.get("origin_country"))
     production = _country_list(context.get("production_countries"))
+    # TMDB normally returns a base code ("zh", "cn"), but accept region-tagged
+    # values such as "zh-CN" / "en_US" from manual matches too.
     language = str(context.get("original_language") or "").strip().lower()
+    language = re.split(r"[-_]", language, maxsplit=1)[0]
 
     all_countries = origin + [code for code in production if code not in origin]
     if not all_countries:
@@ -297,39 +380,68 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
         and not any(code in origin for code in ("KR", "JP", "HK", "TW"))
     )
 
+    if animation:
+        sub = "其他动漫"
+        for code in source:
+            if code in ("CN", "HK", "TW"):
+                sub = "国漫"
+                break
+            if code == "JP":
+                sub = "日漫"
+                break
+            if code in _WESTERN_COUNTRIES:
+                sub = "欧美动漫"
+                break
+        return ["动漫", sub]
+
+    if documentary:
+        return ["纪录片"]
+
+    if variety:
+        return ["综艺"]
+
+    if news:
+        return ["电视剧", "其他剧"]
+
     if media_type == "tv":
-        top = "剧集"
-        labels = {
-            "KR": "韩剧", "JP": "日剧", "HK": "港台剧", "TW": "港台剧",
-            "CN": "国产剧", "TH": "泰剧",
-        }
-        western_label = "美剧"
-        other_label = "其他剧"
-        animation_label = "动画剧"
+        sub = "其他剧"
+        if cantonese_hk_tw:
+            sub = "港台剧"
+        else:
+            for code in source:
+                if code in ("HK", "TW"):
+                    sub = "港台剧"
+                    break
+                if code == "CN":
+                    sub = "国产剧"
+                    break
+                if code == "KR":
+                    sub = "韩剧"
+                    break
+                if code == "JP":
+                    sub = "日剧"
+                    break
+                if code in _WESTERN_COUNTRIES:
+                    sub = "欧美剧"
+                    break
+        return ["电视剧", sub]
+
+    sub = "其他电影"
+    if cantonese_hk_tw:
+        sub = "港台电影"
     else:
-        top = "电影"
         labels = {
             "KR": "韩国电影", "JP": "日本电影", "HK": "港台电影", "TW": "港台电影",
             "CN": "国产电影", "IN": "印度电影", "TH": "泰国电影",
         }
-        western_label = "欧美电影"
-        other_label = "其他电影"
-        animation_label = "动画电影"
-
-    if animation:
-        sub = animation_label
-    elif cantonese_hk_tw:
-        sub = labels["HK"]
-    else:
-        sub = ""
         for code in source:
             if code in labels:
                 sub = labels[code]
                 break
             if code in _WESTERN_COUNTRIES:
-                sub = western_label
+                sub = "欧美电影"
                 break
-    return [top, sub or other_label]
+    return ["电影", sub]
 
 def _organize_target_dir(
     root_path: str,
@@ -345,7 +457,9 @@ def _organize_target_dir(
     parts.extend(_render_path_parts(
         settings.template_for(media_type, "folder", mode="organize"), context
     ))
-    if media_type == "tv":
+    if media_type == "tv" and str(context.get("season") or "").strip():
+        # No parsed season/episode (e.g. a variety special): do not create a
+        # bare "Season" directory.
         parts.extend(_render_path_parts(
             settings.template_for(media_type, "season", mode="organize"), context
         ))
@@ -378,14 +492,22 @@ def _match_from_request(
     request: dict, tmdb: TMDBClient
 ) -> tuple[TMDBMatch | None, str]:
     tmdb_id = request.get("tmdb_id")
-    media_type = request.get("media_type") or "movie"
+    requested_type = str(request.get("media_type") or "")
     if tmdb_id:
         if not tmdb.enabled:
             return None, "未配置 TMDB Token"
-        try:
-            match = tmdb.lookup(int(tmdb_id), media_type)
+        # TMDB movie/tv ids are separate namespaces.  When the caller did not
+        # say which one it is, try both instead of assuming "movie".
+        types = [requested_type] if requested_type else ["movie", "tv"]
+        last_error = ""
+        for media_type in types:
+            try:
+                match = tmdb.lookup(int(tmdb_id), media_type)
+            except (TMDBError, ValueError, TypeError) as exc:
+                last_error = str(exc)
+                continue
             if match is None:
-                return None, "TMDB ID 不存在"
+                continue
             season = request.get("season")
             episode = request.get("episode")
             if media_type == "tv" and season and episode:
@@ -395,14 +517,13 @@ def _match_from_request(
                 except TMDBError:
                     pass
             return match, ""
-        except (TMDBError, ValueError, TypeError) as exc:
-            return None, f"TMDB: {exc}"
+        return None, f"TMDB: {last_error}" if last_error else "TMDB ID 不存在"
     # Manual title without a TMDB id.
     title = request.get("title") or ""
     if title:
         return (
             TMDBMatch(
-                media_type=media_type,
+                media_type=requested_type or "movie",
                 title=title,
                 year=request.get("year"),
                 episode_title=request.get("episode_title") or "",
@@ -410,7 +531,6 @@ def _match_from_request(
             "",
         )
     return None, ""
-
 
 def build_plan(
     requests: list[dict],
@@ -458,8 +578,12 @@ def build_plan(
         parsed.web_source = best_web_source(
             parsed.web_source, (media or {}).get("web_source")
         )
-        media_type = request.get("media_type") or parsed.media_type
         match, match_error = _match_from_request(request, tmdb)
+        media_type = (
+            request.get("media_type")
+            or (match.media_type if match else "")
+            or parsed.media_type
+        )
         if match_error:
             warnings.append(f"{os.path.basename(source)}：{match_error}")
 
@@ -618,8 +742,12 @@ def build_plan_cd2(
             warnings.append(f"CD2 探测失败 {posixpath.basename(source)}：{exc}")
 
         parsed = parse_release_name(posixpath.basename(source))
-        media_type = request.get("media_type") or parsed.media_type
         match, match_error = _match_from_request(request, tmdb)
+        media_type = (
+            request.get("media_type")
+            or (match.media_type if match else "")
+            or parsed.media_type
+        )
         if match_error:
             warnings.append(f"{posixpath.basename(source)}：{match_error}")
         overrides = {
@@ -666,7 +794,7 @@ def build_plan_cd2(
             parts.extend(_render_path_parts(
                 settings.template_for(media_type, "folder", mode="organize"), context
             ))
-            if media_type == "tv":
+            if media_type == "tv" and str(context.get("season") or "").strip():
                 parts.extend(_render_path_parts(
                     settings.template_for(media_type, "season", mode="organize"), context
                 ))

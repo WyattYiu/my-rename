@@ -247,9 +247,11 @@ class TMDBMatch:
     auto: bool = False
     imdb_id: str = ""
     genres: list[str] = field(default_factory=list)
+    genre_ids: list[int] = field(default_factory=list)
     origin_country: list[str] = field(default_factory=list)
     production_countries: list[str] = field(default_factory=list)
     original_language: str = ""
+    show_type: str = ""              # TMDB TV type: Scripted / Reality / Talk Show / ...
     platforms: list[str] = field(default_factory=list)
 
     @property

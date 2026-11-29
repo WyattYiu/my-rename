@@ -825,9 +825,11 @@ def build_context(
         "episode": episode,
         "episode_title": episode_title,
         "genres": genres,
+        "genre_ids": _get(match, "genre_ids") or [],
         "origin_country": origin_country,
         "production_countries": production_countries,
         "original_language": original_language,
+        "show_type": _get(match, "show_type") or "",
         "season_episode": _season_episode(season, episode, release, forced_episodes),
         "episode_last": (
             int(((forced_episodes or _get(release, "episodes") or [episode])[-1]))
