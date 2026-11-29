@@ -100,6 +100,13 @@
     parts.pop();
     return parts.join("/") || "/";
   };
+  // 后端 scanner._group_dir 会把 Season 子目录合并到剧集根目录作为状态键；
+  // 前端读后端状态时必须用同一套键，否则跨季组读不到任何后端状态。
+  const backendDirKey = (path) => {
+    const dir = dirname(path);
+    const base = dir.split("/").pop() || "";
+    return /^(season|s)\s*0?\d+/i.test(base) ? dirname(dir) : dir;
+  };
   const SCAN_CONFIG_KEY = "myrename.scanConfig";
 
   function saveScanConfig() {
@@ -1397,6 +1404,11 @@
         state.scanTabsByRoot.set(task.path, counts.pending ? "pending" : "done");
       }
       state.scanRunning = false;
+      const backendStates = {};
+      for (const task of state.scanTasks) {
+        Object.assign(backendStates, (task.result && task.result.auto_states) || {}, task.autoStates || {});
+      }
+      reconcileAutoStates(backendStates);
       renderScan(true);
       loadStatus().catch(() => {});
       if (state.autoStats && state.autoStats.groups) {
@@ -1411,6 +1423,7 @@
     } catch (error) {
       if (epoch !== state.scanEpoch) return;
       state.scanRunning = false;
+      reconcileAutoStates({});
       toast(error.message, true);
     }
   }
@@ -1634,6 +1647,8 @@
     for (const item of group) {
       const dir = dirname(item.path || "");
       if (dir) dirs.add(dir);
+      const bdir = backendDirKey(item.path || "");
+      if (bdir) dirs.add(bdir);
     }
     const statuses = [];
     for (const dir of dirs) {
@@ -1641,6 +1656,24 @@
       if (auto && auto.status) statuses.push(auto.status);
     }
     return statuses;
+  }
+
+  // 扫描终态后对账：前端本地写入的 queued/organizing/probing 条目，若后端
+  // 结果里没有对应键（部分成功路径会移除组键），按文件事实重算——全部已
+  // 整理则置 done，否则删除残留条目，避免徽标永久卡在「整理中」。
+  function reconcileAutoStates(backendStates) {
+    const active = new Set(["queued", "organizing", "probing"]);
+    for (const [dir, value] of Object.entries(state.autoStates || {})) {
+      if (!value || !active.has(value.status)) continue;
+      if (backendStates && backendStates[dir]) continue;
+      const items = (state.items || []).filter((item) =>
+        dirname(item.path || "") === dir || backendDirKey(item.path || "") === dir);
+      if (items.length && items.every((item) => itemOrganized(item))) {
+        state.autoStates[dir] = { status: "done", total: items.length };
+      } else if (!state.scanRunning) {
+        delete state.autoStates[dir];
+      }
+    }
   }
 
   function groupTitleFor(group) {
@@ -1938,11 +1971,30 @@
     const autoState = state.autoStates[dirname(representative.path)] || null;
     // 跨季合并组覆盖多个目录：徽标状态按目录聚合，而不是只看第一集所在目录。
     const autoStatus = groupBackendStatuses(group).length ? groupStatusFor(group) : (autoState && autoState.status) || "";
-    const autoProgress = autoState
-      && (autoState.status === "probing" || autoState.status === "organizing")
-      && autoState.total
-      ? ` ${Math.min(autoState.done || 0, autoState.total)}/${autoState.total}`
-      : "";
+    let autoProgress = "";
+    if (autoStatus === "probing" || autoStatus === "organizing") {
+      // 进度按组内各目录的后端状态求和；优先取后端键（show 目录），
+      // 没有后端条目时才用前端本地键（season 目录），避免重复计数。
+      const keys = new Set();
+      for (const item of group) {
+        const bkey = backendDirKey(item.path || "");
+        keys.add(state.autoStates[bkey] ? bkey : dirname(item.path || ""));
+      }
+      let done = 0;
+      let total = 0;
+      for (const key of keys) {
+        const entry = state.autoStates[key];
+        if (entry && (entry.status === "probing" || entry.status === "organizing") && entry.total) {
+          done += Math.min(entry.done || 0, entry.total);
+          total += entry.total;
+        }
+      }
+      if (!total && autoState && autoState.total) {
+        done = Math.min(autoState.done || 0, autoState.total);
+        total = autoState.total;
+      }
+      if (total) autoProgress = ` ${done}/${total}`;
+    }
     const autoCurrent = autoState && autoState.current ? autoState.current : "";
     // 所属媒体库的扫描任务暂停时，探测中/整理中文案追加提示。
     const rootTask = state.scanTasks.find((task) => task.path === rootPath);
@@ -2499,7 +2551,14 @@
     if (state.selected.size === 0) {
       for (const target of editedTargets) state.selected.add(target);
     }
-    state.autoStates[immediateGroupKey] = { status: "queued", total: editedTargets.length };
+    const preDirs = new Map();
+    for (const target of editedTargets) {
+      const dir = dirname(target);
+      preDirs.set(dir, (preDirs.get(dir) || 0) + 1);
+    }
+    for (const [dir, count] of preDirs) {
+      state.autoStates[dir] = { status: "queued", total: count };
+    }
     editedTargets.forEach((target) => {
       const row = state.items.find((entry) => entry.path === target);
       if (row) row.autoStatus = "queued";

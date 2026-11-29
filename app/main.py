@@ -784,11 +784,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 summary = plan_data.get("summary", {})
                 if int(summary.get("files", 0)) < total:
                     with stats_lock:
+                        # 源文件"缺失"若是因为已被手动整理移走（在 processed_paths
+                        # 里），整组应判 done 而非 incomplete——否则并发时序下
+                        # 组会永久卡在待补全（源已不在，闸门永远过不了）。
+                        op_sources = {op.get("source") for op in plan_data.get("ops", [])}
+                        missing = [r["path"] for r in requests if r["path"] not in op_sources]
+                        if missing and all(p in processed_paths for p in missing):
+                            auto_stats["ok"] += 1
+                            auto_states[group_key] = {"status": "done", "total": total}
+                            for request in requests:
+                                item_states[request["path"]] = "done"
+                            return
                         auto_stats["skipped"] += 1
                         auto_states[group_key] = {"status": "incomplete", "total": total}
                         # P1#6: 标记出具体是哪些文件缺字段/无法定位，
                         # 让 UI 能在待处理页签里逐文件引导补全/重探。
-                        op_sources = {op.get("source") for op in plan_data.get("ops", [])}
                         warnings = plan_data.get("warnings") or []
                         for request in requests:
                             item_states[request["path"]] = "incomplete"
@@ -860,8 +870,20 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         for request in requests:
                             if request["path"] in renamed_paths:
                                 item_states[request["path"]] = "done"
-                        # 组级状态回落到文件聚合，等 on_group_done 全组判定
-                        auto_states.pop(group_key, None)
+                        # 组级状态按事实回落，绝不删除键：删除会让前端本地
+                        # 残留的 organizing/queued 条目在扫描终态后无人对账，
+                        # 徽标永久卡在「整理中」。全部已整理→done；否则回到
+                        # 非活跃状态，等 on_group_done 做整组判定。
+                        stored = group_items_store.get(group_key) or []
+                        if stored and all(getattr(i, "path", "") in processed_paths for i in stored):
+                            auto_states[group_key] = {"status": "done", "total": len(stored)}
+                        else:
+                            prior = auto_states.get(group_key) or {}
+                            prior_status = prior.get("status")
+                            auto_states[group_key] = {
+                                "status": prior_status if prior_status not in ("queued", "organizing", "probing", None) else "recognized",
+                                "total": prior.get("total") or len(stored) or total,
+                            }
                     else:
                         auto_states[group_key] = {"status": "done", "total": total}
                         for request in requests:
