@@ -134,7 +134,7 @@ docker compose up -d --build
 services:
   my-rename:
     build: .
-    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.1.2}
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.1.3}
     container_name: my-rename
     restart: unless-stopped
     network_mode: host
@@ -171,7 +171,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:1.1.2
+wyattyiu/my-rename:1.1.3
 wyattyiu/my-rename:latest
 ```
 
@@ -214,7 +214,7 @@ data/my-rename.db     # 任务、批次、操作历史、探测缓存
 | `CD2_USERNAME` / `CD2_PASSWORD` / `CD2_TOKEN` | 空 | CD2 登录凭据；也可在「CD2 助手」页填写 |
 | `CD2_ROOT` | `/cloud` | CD2 本地挂载根（仅本地探测使用） |
 | `WEB_USERNAME` / `WEB_PASSWORD` | `admin` / 空 | 设置密码后启用 HTTP Basic 登录 |
-| `DEEP_HDR` | `auto` | 动态 HDR 解码策略：`auto` / `always` / `off`；`auto` 只在转移特性提示可能存在 HDR10+ / HDR Vivid 时才解码，减少对网盘的重复读取 |
+| `DEEP_HDR` | `always` | 动态 HDR 解码策略：`always` / `auto` / `off`；`always` 对每个文件都做一次动态 HDR 解码确认（精度优先），`auto` 只在转移特性提示可能存在 HDR10+ / HDR Vivid 时才解码 |
 | `AUDIO_PREFER_LANG` | 空 | 优先音轨语言，如 `zh` |
 | `MYRENAME_ROOTS` | 空 | 媒体库列表；JSON 数组或 `名称=路径;名称=路径` |
 | `LOG_LEVEL` | `INFO` | 日志级别 |

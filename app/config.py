@@ -67,7 +67,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "discover_batch_pause": 3.0,
     "probe_read_mb": 128,
     "probe_read_mb_remote": 24,
-    "deep_hdr": "auto",
+    "deep_hdr": "always",
     "audio_prefer_lang": "",
     "max_scan_files": 5000,
     "delete_empty_dirs": True,
@@ -80,7 +80,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scan_prefs": {},
     "cd2_watch_dirs": [],
     "cd2_watch_seconds": 60,
-    "settings_version": 6,
+    "settings_version": 7,
 }
 
 _ALLOWED = set(DEFAULT_SETTINGS)
@@ -139,12 +139,9 @@ class Settings:
             self.migrated = True
         if raw_version < 6:
             # Traffic-friendly defaults for cloud providers (115 risk control):
-            # deep HDR decode only runs when the transfer characteristics hint
-            # it is needed, remote probing reads a bounded head instead of the
-            # full 128MB, and the mount watcher polls once a minute instead of
-            # every 5 seconds.
-            if self.data.get("deep_hdr") == "always":
-                self.data["deep_hdr"] = "auto"
+            # remote probing reads a bounded head instead of the full 128MB,
+            # and the mount watcher polls once a minute instead of every 5
+            # seconds.
             try:
                 remote_mb = int(self.data.get("probe_read_mb_remote", 0) or 0)
             except (TypeError, ValueError):
@@ -158,6 +155,14 @@ class Settings:
             if 0 < watch <= 5:
                 self.data["cd2_watch_seconds"] = 60
             self.data["settings_version"] = 6
+            self.migrated = True
+        if raw_version < 7:
+            # 1.1.0 briefly defaulted dynamic HDR decoding to "auto"; restore
+            # precision-first "always" (the deep decode pass is the only way to
+            # be certain about HDR10+ / HDR Vivid in stubborn muxes).
+            if self.data.get("deep_hdr") == "auto":
+                self.data["deep_hdr"] = "always"
+            self.data["settings_version"] = 7
             self.migrated = True
         if apply_env:
             self._apply_env()
@@ -292,7 +297,7 @@ class Settings:
         if self.data.get("rename_mode") not in ("inplace", "organize"):
             self.data["rename_mode"] = "inplace"
         if self.data["deep_hdr"] not in ("auto", "always", "off"):
-            self.data["deep_hdr"] = "auto"
+            self.data["deep_hdr"] = "always"
         self.data["concurrency"] = max(1, min(8, int(self.data["concurrency"])))
         try:
             self.data["max_parallel_scans"] = max(
