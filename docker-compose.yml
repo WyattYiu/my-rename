@@ -16,7 +16,7 @@
 services:
   my-rename:
     build: .
-    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.1.0}
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.1.1}
     container_name: my-rename
     restart: unless-stopped
     stop_grace_period: 30s
