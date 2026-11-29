@@ -264,6 +264,10 @@
             <label class="field"><span>最小文件大小（MB，过滤样片）</span><input type="number" id="set-minsize" min="0"></label>
           </div>
           <div class="row-2">
+            <label class="field"><span>远程探测读取上限 (MB)</span><input type="number" id="set-read-mb-remote" name="probe_read_mb_remote" min="4" max="512" title="CD2 远程流探测最多读取的数据量；本地盘使用上面的探测读取上限"></label>
+            <label class="field"><span></span><span class="hint">CD2 远程流探测最多读取的数据量；越小越省流量、对网盘更友好，moov 在文件尾部的 MP4 可能需要调大。</span></label>
+          </div>
+          <div class="row-2">
             <label class="field"><span>扫描文件间隔（秒，防限流）</span><input type="number" id="set-scan-interval" min="0" max="60" step="0.5"></label>
             <label class="field"><span>每发现文件数（个）</span><input type="number" id="set-discover-batch" min="10" max="5000"></label>
             <label class="field"><span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5"></label>
@@ -498,7 +502,7 @@
     <div class="modal-foot"><span class="muted confirm-hint">Esc 取消 · Enter 确认</span><div class="foot-actions"><button class="btn ghost" id="btn-confirm-cancel">取消</button><button class="btn primary" id="btn-confirm-ok">确定</button></div></div>
   </dialog>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast-wrap" class="toast-wrap"></div>
   <script src="/assets/app.js"></script>
 </body>
 </html>

@@ -44,7 +44,10 @@ def run(path: str, timeout: float = 60) -> dict[str, Any]:
         MEDIAINFO,
         "--Output=JSON",
         "--Language=raw",
-        "--ParseSpeed=1",
+        # 0.5 skips the deep stream-stats pass (which can read tens of GB from
+        # a 20GB remux over a network mount) while still returning every
+        # HDR / Dolby Vision / audio track field used for naming.
+        "--ParseSpeed=0.5",
         "--File_TestContinuousFileNames=0",
         "--Details=0",
         path,

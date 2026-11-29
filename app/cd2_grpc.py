@@ -25,14 +25,8 @@ def _target(url: str) -> str:
 
 def get_token(url: str, username: str, password: str, timeout: float = 8.0) -> dict:
     target = _target(url)
-    channel = grpc.insecure_channel(
-        target,
-        options=[
-            ("grpc.max_receive_message_length", 16 * 1024 * 1024),
-        ],
-    )
+    _, stub = _client(url)
     try:
-        stub = clouddrive_pb2_grpc.CloudDriveFileSrvStub(channel)
         response = stub.GetToken(
             clouddrive_pb2.GetTokenRequest(
                 userName=username,
@@ -55,8 +49,6 @@ def get_token(url: str, username: str, password: str, timeout: float = 8.0) -> d
     except grpc.RpcError as exc:
         detail = exc.details() if hasattr(exc, "details") else str(exc)
         raise ValueError(f"CD2 gRPC 登录失败：{detail}") from exc
-    finally:
-        channel.close()
 
 
 _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
@@ -90,11 +82,59 @@ def _metadata(token: str):
     return (("authorization", f"Bearer {token}"),) if token else ()
 
 
-def _channel(url: str):
-    return grpc.insecure_channel(
-        _target(url),
-        options=[("grpc.max_receive_message_length", 16 * 1024 * 1024)],
-    )
+# Process-wide persistent channels.  Rebuilding a channel per call costs a TCP
+# + HTTP/2 handshake on every RPC; with thousands of files per scan that adds
+# minutes of pure overhead and extra connection churn against the cloud
+# provider behind CD2.  Channels auto-reconnect, so they are kept open.
+_CHANNELS: dict[str, "grpc.Channel"] = {}
+_STUBS: dict[str, object] = {}
+_CHANNEL_LOCK = __import__("threading").Lock()
+
+_CHANNEL_OPTIONS = [
+    ("grpc.max_receive_message_length", 16 * 1024 * 1024),
+    # Keep the connection to CD2 (same host / LAN) healthy so reused channels
+    # never stall on a dead socket.
+    ("grpc.keepalive_time_ms", 30_000),
+    ("grpc.keepalive_timeout_ms", 10_000),
+]
+
+
+def _client(url: str):
+    """Return the persistent (channel, stub) pair for one CD2 target."""
+    target = _target(url)
+    with _CHANNEL_LOCK:
+        channel = _CHANNELS.get(target)
+        if channel is None:
+            channel = grpc.insecure_channel(target, options=_CHANNEL_OPTIONS)
+            _CHANNELS[target] = channel
+            _STUBS[target] = clouddrive_pb2_grpc.CloudDriveFileSrvStub(channel)
+        return channel, _STUBS[target]
+
+
+def reset_channel(url: str) -> None:
+    """Drop the cached channel for one target (e.g. after CD2 restarted)."""
+    target = _target(url)
+    with _CHANNEL_LOCK:
+        channel = _CHANNELS.pop(target, None)
+        _STUBS.pop(target, None)
+    if channel is not None:
+        try:
+            channel.close()
+        except Exception:
+            pass
+
+
+def close_all_channels() -> None:
+    """Close every cached channel (used on shutdown / tests)."""
+    with _CHANNEL_LOCK:
+        channels = list(_CHANNELS.values())
+        _CHANNELS.clear()
+        _STUBS.clear()
+    for channel in channels:
+        try:
+            channel.close()
+        except Exception:
+            pass
 
 
 def force_expire_dir_cache(
@@ -108,13 +148,9 @@ def force_expire_dir_cache(
 ) -> None:
     """Ask CD2 to drop its cached listing for one directory, if supported."""
     token_value = authenticate(url, username, password, token, timeout=min(timeout, 8.0))
-    channel = _channel(url)
+    _, stub = _client(url)
     try:
-        method = channel.unary_unary(
-            "/clouddrive.CloudDriveFileSrv/ForceExpireDirCache",
-            request_serializer=clouddrive_pb2.FileRequest.SerializeToString,
-            response_deserializer=empty_pb2.Empty.FromString,
-        )
+        method = stub.ForceExpireDirCache
         method(
             clouddrive_pb2.FileRequest(path=path or "/"),
             metadata=_metadata(token_value),
@@ -123,8 +159,6 @@ def force_expire_dir_cache(
     except Exception:
         # Older CD2 builds may not expose this RPC; listing still works.
         pass
-    finally:
-        channel.close()
 
 def list_subfiles(
     url: str,
@@ -136,9 +170,8 @@ def list_subfiles(
     timeout: float = 20.0,
 ) -> list[dict]:
     token_value = authenticate(url, username, password, token, timeout=min(timeout, 8.0))
-    channel = _channel(url)
+    _, stub = _client(url)
     try:
-        stub = clouddrive_pb2_grpc.CloudDriveFileSrvStub(channel)
         replies = stub.GetSubFiles(
             clouddrive_pb2.ListSubFileRequest(path=path or "/"),
             metadata=_metadata(token_value),
@@ -159,8 +192,6 @@ def list_subfiles(
     except grpc.RpcError as exc:
         detail = exc.details() if hasattr(exc, "details") else str(exc)
         raise ValueError(f"CD2 目录读取失败：{detail}") from exc
-    finally:
-        channel.close()
 
 
 def get_mount_points(
@@ -174,9 +205,8 @@ def get_mount_points(
     from google.protobuf import empty_pb2
 
     token_value = authenticate(url, username, password, token, timeout=timeout)
-    channel = _channel(url)
+    _, stub = _client(url)
     try:
-        stub = clouddrive_pb2_grpc.CloudDriveFileSrvStub(channel)
         result = stub.GetMountPoints(
             empty_pb2.Empty(),
             metadata=_metadata(token_value),
@@ -194,15 +224,12 @@ def get_mount_points(
     except grpc.RpcError as exc:
         detail = exc.details() if hasattr(exc, "details") else str(exc)
         raise ValueError(f"CD2 挂载点读取失败：{detail}") from exc
-    finally:
-        channel.close()
 
 
 def _call(url: str, method: str, request, *, username="", password="", token="", timeout=20.0):
     token_value = authenticate(url, username, password, token, timeout=min(timeout, 8.0))
-    channel = _channel(url)
+    _, stub = _client(url)
     try:
-        stub = clouddrive_pb2_grpc.CloudDriveFileSrvStub(channel)
         result = getattr(stub, method)(
             request, metadata=_metadata(token_value), timeout=timeout
         )
@@ -210,8 +237,6 @@ def _call(url: str, method: str, request, *, username="", password="", token="",
     except grpc.RpcError as exc:
         detail = exc.details() if hasattr(exc, "details") else str(exc)
         raise ValueError(f"CD2 {method} 失败：{detail}") from exc
-    finally:
-        channel.close()
 
 
 def rename_file(url: str, path: str, new_name: str, *, username="", password="", token="") -> dict:

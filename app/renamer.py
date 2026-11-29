@@ -732,6 +732,34 @@ def build_plan_cd2(
         "password": settings.data.get("cd2_password", ""),
         "token": settings.data.get("cd2_token", ""),
     }
+
+    # Per-plan directory listing cache.  A season of episodes shares one parent
+    # directory; one GetSubFiles call replaces a find_file RPC per file, which
+    # matters a lot for cloud-provider rate limits.
+    dir_cache: dict[str, list[dict] | None] = {}
+
+    def _list_dir(dirpath: str) -> list[dict] | None:
+        """List one directory once per plan; None means listing failed."""
+        key = "/" + str(dirpath).strip("/")
+        if key in dir_cache:
+            return dir_cache[key]
+        try:
+            entries = list_subfiles(url, key, timeout=20.0, **auth)
+            dir_cache[key] = entries
+        except Exception:
+            # Network hiccup or nonexistent directory: fall back to find_file.
+            dir_cache[key] = None
+        return dir_cache[key]
+
+    def _lookup(dirpath: str, name: str) -> dict | None:
+        entries = _list_dir(dirpath)
+        if entries is not None:
+            for entry in entries:
+                if entry.get("name") == name:
+                    return entry
+            return None
+        return find_file(url, posixpath.join(dirpath, name), **auth)
+
     for request in requests:
         mode = str(request.get("mode") or settings.data.get("rename_mode") or "inplace")
         if mode not in ("inplace", "organize"):
@@ -744,16 +772,22 @@ def build_plan_cd2(
         if root is None:
             warnings.append(f"跳过不在媒体库列表内的路径：{source}")
             continue
-        info = find_file(url, source, **auth)
+        info = _lookup(posixpath.dirname(source), posixpath.basename(source))
         if not info or info.get("is_dir"):
             warnings.append(f"CD2 文件不存在：{source}")
             continue
         media = None
         try:
-            link = download_url(url, source, **auth)
-            media = probe_runner.probe_remote(
-                source, link, size=info.get("size", 0), mtime=info.get("mtime", 0)
+            # Cached probe result means the stream is never read: skip
+            # download_url (and its RPC, and the provider bandwidth).
+            media = probe_runner.peek_cached(
+                source, int(info.get("size") or 0), float(info.get("mtime") or 0)
             )
+            if media is None:
+                link = download_url(url, source, **auth)
+                media = probe_runner.probe_remote(
+                    source, link, size=info.get("size", 0), mtime=info.get("mtime", 0)
+                )
         except Exception as exc:
             warnings.append(f"CD2 探测失败 {posixpath.basename(source)}：{exc}")
 
@@ -825,7 +859,7 @@ def build_plan_cd2(
             target = posixpath.join(posixpath.dirname(source), stem + extension)
         if source == target:
             status, reason = "same", "名称未变化"
-        elif find_file(url, target, **auth):
+        elif _lookup(posixpath.dirname(target), posixpath.basename(target)):
             status, reason = "conflict", "目标已存在"
         else:
             status, reason = "ok", ""
@@ -1098,6 +1132,9 @@ def _apply_plan_cd2(
     results: list[dict] = []
     batch_id = uuid.uuid4().hex
     total_ops = len(ops)
+    # Directories already confirmed to exist (or just created) within this
+    # batch: skips one find_file RPC per file for shared season folders.
+    known_dirs: set[str] = set()
     with _APPLY_LOCK:
         for index, op in enumerate(ops):
             if progress is not None:
@@ -1120,11 +1157,15 @@ def _apply_plan_cd2(
             created: list[str] = []
             try:
                 for directory in op.get("create_dirs") or []:
+                    if directory in known_dirs:
+                        continue
                     if find_file(url, directory, **auth):
+                        known_dirs.add(directory)
                         continue
                     parent = posixpath.dirname(directory)
                     name = posixpath.basename(directory)
                     create_folder(url, parent, name, **auth)
+                    known_dirs.add(directory)
                     created.append(directory)
                 target_dir = posixpath.dirname(target)
                 target_name = posixpath.basename(target)

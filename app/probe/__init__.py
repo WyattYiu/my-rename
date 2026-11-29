@@ -43,11 +43,15 @@ class ProbeRunner:
         prefer_lang: str = "",
         cache: Any = None,
         read_mb: int = 64,
+        read_mb_remote: int | None = None,
     ) -> None:
         self.timeout = timeout
         self.ffprobe_timeout = ffprobe_timeout or timeout
         self.deep_hdr = deep_hdr
         self.read_mb = read_mb
+        # Remote (CD2 HTTP stream) probing reads over the cloud provider; keep
+        # it well below the local read budget to stay gentle on rate limits.
+        self.read_mb_remote = max(4, int(read_mb_remote or read_mb))
         self.prefer_lang = prefer_lang
         self.cache = cache
         self.versions = {
@@ -55,6 +59,23 @@ class ProbeRunner:
             "mediainfo": mediainfo.mediainfo_version(),
             "schema": PROBE_SCHEMA,
         }
+
+    # ------------------------------------------------------------------
+    def peek_cached(self, path: str, size: int | None = None, mtime: float | None = None) -> dict | None:
+        """Return the cached probe document without touching the network.
+
+        Callers use this to skip download_url / pacing for files whose probe
+        result is already cached (no stream will be read).
+        """
+        if self.cache is None:
+            return None
+        try:
+            if size is None or mtime is None:
+                stat = os.stat(path)
+                size, mtime = stat.st_size, stat.st_mtime
+            return self.cache.get_probe(path, int(size), float(mtime), self.versions)
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     def probe(self, path: str, *, refresh: bool = False) -> dict:
@@ -166,7 +187,7 @@ class ProbeRunner:
         errors: list[str] = []
         try:
             ff_data = _ffprobe_with_timeout_retry(
-                lambda timeout: ffprobe.run(url, timeout=timeout, read_mb=self.read_mb),
+                lambda timeout: ffprobe.run(url, timeout=timeout, read_mb=self.read_mb_remote),
                 self.ffprobe_timeout,
             )
         except ProbeError as exc:
