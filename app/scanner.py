@@ -286,6 +286,9 @@ def _refresh_probe_runner(runner, live: Settings | None) -> None:
         runner.timeout = float(data.get("probe_timeout", runner.timeout))
         runner.ffprobe_timeout = float(data.get("ffprobe_timeout", runner.ffprobe_timeout))
         runner.read_mb = int(data.get("probe_read_mb", runner.read_mb))
+        runner.read_mb_remote = int(
+            data.get("probe_read_mb_remote", runner.read_mb_remote)
+        )
         runner.deep_hdr = str(data.get("deep_hdr", runner.deep_hdr))
         runner.prefer_lang = str(data.get("audio_prefer_lang", runner.prefer_lang))
     except (TypeError, ValueError):
