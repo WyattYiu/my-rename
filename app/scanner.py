@@ -23,6 +23,8 @@ from .naming import (
     parse_release_name,
     render_template,
     sanitize_component,
+    version_label,
+    version_signature,
 )
 from .probe import ProbeError, ProbeRunner
 from .tmdb import TMDBClient, TMDBError
@@ -127,7 +129,7 @@ def collect_files(
 
 def _proposed_folder(
     settings: Settings, parsed: ParsedRelease, media: dict | None, match,
-    source_path: str, target_root: str | None,
+    source_path: str, target_root: str | None, version_label: str = "",
 ) -> str:
     if match is None or not target_root:
         return ""
@@ -143,6 +145,7 @@ def _proposed_folder(
             allow_release_tags=bool(settings.data.get("allow_release_tags")),
             media_type=media_type,
         )
+        context["season_version"] = version_label
         target_dir, _, error = _organize_target_dir(
             source_path, settings, context, media_type, target_root,
         )
@@ -150,6 +153,40 @@ def _proposed_folder(
     except Exception:
         log.exception("failed to render organize target for %s", parsed.raw_name)
         return ""
+
+
+def _apply_version_folders(items: list, settings: Settings, target_root: str | None) -> None:
+    """Preview pass: split multi-version seasons into per-version folders so
+    the shown 新目录 matches what build_plan will actually create."""
+    if not target_root:
+        return
+    groups: dict = {}
+    for item in items:
+        match = item.match
+        release = item.release
+        if match is None or release is None:
+            continue
+        if (_get(match, "media_type") or release.media_type) != "tv":
+            continue
+        if release.season is None:
+            continue
+        show = _get(match, "tmdb_id") or release.title or posixpath.dirname(item.path)
+        groups.setdefault((show, release.season), {}).setdefault(
+            version_signature(release), []).append(item)
+    for sigs in groups.values():
+        if len(sigs) <= 1:
+            continue
+        seen: dict = {}
+        for members in sigs.values():
+            base = version_label(members[0].release) or "版本"
+            count = seen.get(base, 0)
+            seen[base] = count + 1
+            label = base if count == 0 else f"{base}-{count + 1}"
+            for item in members:
+                item.proposed_folder = _proposed_folder(
+                    settings, item.release, item.media, item.match,
+                    item.path, target_root, version_label=label,
+                )
 
 
 def _scan_log_line(parsed, media, match, error: str = "") -> str:
@@ -495,6 +532,8 @@ def scan_root(
                 log.exception("scan group callback failed")
             pending_group = []
 
+    if mode == "organize":
+        _apply_version_folders(items, settings, target_root)
     stats["needs_review"] = sum(
         1 for item in items if item.match is None or item.error
     )
@@ -855,6 +894,8 @@ def scan_cd2(
         raise discovery["error"]
     stats["truncated"] = bool(discovery["truncated"])
     stats["total"] = len(items)
+    if mode == "organize":
+        _apply_version_folders(items, settings, target_root)
     stats["needs_review"] = sum(1 for item in items if item.match is None or item.error)
     stats["errors"] = sum(1 for item in items if item.error)
     stats["match_failed"] = sum(1 for item in items if item.match is None)

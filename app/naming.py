@@ -496,6 +496,31 @@ def parse_release_name(filename: str) -> ParsedRelease:
     )
 
 
+def version_signature(parsed: ParsedRelease) -> str:
+    """Release-version fingerprint used to split multi-version seasons.
+
+    Built from filename-parsed technical tags only (no probing), so it is
+    available before any media read and stable across plan/scan passes.
+    """
+    return "|".join([
+        parsed.source or "",
+        parsed.resolution_hint or "",
+        parsed.video_codec_hint or "",
+        ",".join(parsed.hdr_hints or []),
+        parsed.fps_hint or "",
+    ])
+
+
+def version_label(parsed: ParsedRelease) -> str:
+    """Short human-readable discriminator appended to a split season folder."""
+    bits = [
+        parsed.source or "",
+        ",".join(parsed.hdr_hints or []),
+        f"{parsed.fps_hint}fps" if parsed.fps_hint else "",
+    ]
+    return ".".join(b for b in bits if b)
+
+
 # ---------------------------------------------------------------------------
 # template rendering
 # ---------------------------------------------------------------------------

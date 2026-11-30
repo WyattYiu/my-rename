@@ -21,6 +21,8 @@ from .naming import (
     parse_release_name,
     render_template,
     sanitize_component,
+    version_label,
+    version_signature,
 )
 from .probe import ProbeError, ProbeRunner
 from .tmdb import TMDBClient, TMDBError
@@ -459,6 +461,44 @@ def _category_parts(context: dict, media_type: str) -> list[str]:
                 break
     return ["电影", sub]
 
+def _season_version_labels(requests: list[dict]) -> dict:
+    """(show, season) -> {version_signature: label} for multi-version seasons.
+
+    When one season carries several releases (e.g. DV 25fps + WEB-DL HDR10
+    50fps), each version gets its own season folder; single-version seasons
+    keep the plain template output.
+    """
+    groups: dict = {}
+    for request in requests:
+        path = str(request.get("path") or "")
+        if not path:
+            continue
+        parsed = parse_release_name(os.path.basename(path))
+        media_type = request.get("media_type") or parsed.media_type
+        if media_type != "tv":
+            continue
+        season = request.get("season")
+        if season is None:
+            season = parsed.season
+        if season is None:
+            continue
+        show = request.get("tmdb_id") or parsed.title or os.path.dirname(path)
+        groups.setdefault((show, season), {})[version_signature(parsed)] = version_label(parsed)
+    result: dict = {}
+    for key, sigs in groups.items():
+        if len(sigs) <= 1:
+            continue
+        seen: dict = {}
+        labelled: dict = {}
+        for sig, label in sigs.items():
+            base = label or "版本"
+            count = seen.get(base, 0)
+            seen[base] = count + 1
+            labelled[sig] = base if count == 0 else f"{base}-{count + 1}"
+        result[key] = labelled
+    return result
+
+
 def _organize_target_dir(
     root_path: str,
     settings: Settings,
@@ -476,9 +516,14 @@ def _organize_target_dir(
     if media_type == "tv" and str(context.get("season") or "").strip():
         # No parsed season/episode (e.g. a variety special): do not create a
         # bare "Season" directory.
-        parts.extend(_render_path_parts(
+        season_parts = _render_path_parts(
             settings.template_for(media_type, "season", mode="organize"), context
-        ))
+        )
+        # 多版本季：把版本判别符追加到季文件夹名，拆成多个季目录。
+        season_version = str(context.get("season_version") or "").strip()
+        if season_version and season_parts:
+            season_parts[-1] = sanitize_component(f"{season_parts[-1]} ({season_version})", 220)
+        parts.extend(season_parts)
     target_dir = os.path.realpath(os.path.join(root_path, *parts)) if parts else root_path
     try:
         if os.path.commonpath([root_path, target_dir]) != root_path:
@@ -564,6 +609,7 @@ def build_plan(
     ops: list[dict] = []
     warnings: list[str] = []
     folder_seen: set[str] = set()
+    version_labels = _season_version_labels(requests)
 
     for request in requests:
         mode = str(request.get("mode") or settings.data.get("rename_mode") or "inplace")
@@ -626,6 +672,10 @@ def build_plan(
             media_type=media_type,
             allow_release_tags=bool(settings.data.get("allow_release_tags")),
         )
+        context["season_version"] = version_labels.get(
+            (request.get("tmdb_id") or parsed.title or os.path.dirname(source), context.get("season")),
+            {},
+        ).get(version_signature(parsed), "")
         if not context.get("title"):
             warnings.append(
                 f"{os.path.basename(source)}：没有 TMDB 匹配，已跳过"
@@ -762,6 +812,8 @@ def build_plan_cd2(
             return None
         return find_file(url, posixpath.join(dirpath, name), **auth)
 
+    version_labels = _season_version_labels(requests)
+
     for request in requests:
         mode = str(request.get("mode") or settings.data.get("rename_mode") or "inplace")
         if mode not in ("inplace", "organize"):
@@ -821,6 +873,10 @@ def build_plan_cd2(
             overrides=overrides, media_type=media_type,
             allow_release_tags=bool(settings.data.get("allow_release_tags")),
         )
+        context["season_version"] = version_labels.get(
+            (request.get("tmdb_id") or parsed.title or posixpath.dirname(source), context.get("season")),
+            {},
+        ).get(version_signature(parsed), "")
         if not context.get("title"):
             warnings.append(f"{posixpath.basename(source)}：没有 TMDB 匹配，已跳过")
             continue
@@ -848,9 +904,13 @@ def build_plan_cd2(
                 settings.template_for(media_type, "folder", mode="organize"), context
             ))
             if media_type == "tv" and str(context.get("season") or "").strip():
-                parts.extend(_render_path_parts(
+                season_parts = _render_path_parts(
                     settings.template_for(media_type, "season", mode="organize"), context
-                ))
+                )
+                season_version = str(context.get("season_version") or "").strip()
+                if season_version and season_parts:
+                    season_parts[-1] = sanitize_component(f"{season_parts[-1]} ({season_version})", 220)
+                parts.extend(season_parts)
             base_root = target_root or root["path"]
             target_dir = posixpath.join(base_root, *parts) if parts else base_root
             cursor = base_root

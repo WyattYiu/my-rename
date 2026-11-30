@@ -616,3 +616,38 @@ def test_undo_local_mode_with_settings_restores_file(tmp_path: Path):
     undone = undo_batch(result["batch_id"], db, settings)
     assert undone["summary"]["restored"] == 1, undone["summary"]
     assert source.exists() and not target.exists()
+
+
+def test_multi_version_season_splits_into_per_version_folders(tmp_path: Path):
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    a = root / "Show.S01E01.2160p.HEVC.DV.10bit.25fps.AAC.mkv"
+    b = root / "Show.S01E01.2160p.WEB-DL.HDR10.10bit.50fps.AAC.mkv"
+    a.write_bytes(b"test")
+    b.write_bytes(b"test")
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    req = lambda p, ep: {"path": str(p), "title": "Show", "year": 2024,
+                         "media_type": "tv", "season": 1, "episode": ep}
+    plan = build_plan([req(a, 1), req(b, 1)], settings, db, FakeProbe(), None)
+    dirs = {Path(op["source"]).name: Path(op["target"]).parent.name
+            for op in plan["ops"] if op["kind"] == "file"}
+    assert dirs[a.name] == "Season 1 (DV.25fps)"
+    assert dirs[b.name] == "Season 1 (WEB-DL.HDR10.50fps)"
+    assert dirs[a.name] != dirs[b.name]
+
+
+def test_single_version_season_keeps_plain_folder(tmp_path: Path):
+    settings = _settings(tmp_path, "organize")
+    root = Path(settings.data["roots"][0]["path"])
+    a = root / "Show.S01E01.2160p.WEB-DL.HDR10.10bit.50fps.AAC.mkv"
+    a.write_bytes(b"test")
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    plan = build_plan(
+        [{"path": str(a), "title": "Show", "year": 2024, "media_type": "tv",
+          "season": 1, "episode": 1}],
+        settings, db, FakeProbe(), None,
+    )
+    op = next(op for op in plan["ops"] if op["kind"] == "file")
+    assert Path(op["target"]).parent.name == "Season 1"

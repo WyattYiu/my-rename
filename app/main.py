@@ -756,6 +756,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             scan_finished = threading.Event()
             queue_worker = None
             group_lock = threading.RLock()
+            # key -> {path: override}。多版本（同季集不同 release）时手动补全
+            # 只作用于提交的那批版本文件，不能整目录套用，否则会覆盖另一版本。
             group_overrides: dict[str, dict] = {}
             group_items_store: dict[str, list] = {}
             done_groups: set[str] = set()
@@ -947,10 +949,19 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 done = key in done_groups
                                 stored = group_items_store.get(key)
                             if entry.get("defer") and not done:
-                                # Remember the manual fields and let on_group_done
-                                # apply them to every episode of the complete group.
+                                # Remember the manual fields per submitted path so
+                                # on_group_done applies them only to that version
+                                # subgroup, not every episode of the directory.
                                 with group_lock:
-                                    group_overrides[key] = override
+                                    per_path = group_overrides.setdefault(key, {})
+                                    for item in entry["items"]:
+                                        path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+                                        if path:
+                                            # 身份字段整批共享，手动技术字段保留
+                                            # 每个文件自己的（多版本不互相覆盖）。
+                                            own = dict(override)
+                                            own["manual"] = (item.get("manual") or {}) if isinstance(item, dict) else {}
+                                            per_path[path] = own
                                 with stats_lock:
                                     auto_states[key] = {"status": "queued", "total": len(entry["items"])}
                                 continue
@@ -969,7 +980,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 items = stored or entry["items"]
                             else:
                                 items = entry["items"]
-                            requests = group_requests(items, override)
+                            manual_by_path = {
+                                i["path"]: (i.get("manual") or {})
+                                for i in entry["items"] if isinstance(i, dict) and i.get("path")
+                            }
+                            requests = []
+                            for item in items:
+                                path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+                                own = dict(override)
+                                own["manual"] = manual_by_path.get(path, override.get("manual") or {})
+                                requests.extend(group_requests([item], own))
                             if not requests:
                                 continue
                             process_requests(
@@ -994,14 +1014,22 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 with group_lock:
                     done_groups.add(group_key)
                     group_items_store[group_key] = group_items
-                    override = group_overrides.pop(group_key, None)
-                if override is None:
-                    with queue_lock:
-                        for index, entry in enumerate(manual_queue):
-                            if entry.get("defer") and entry.get("key") == group_key:
-                                override = group_override(entry["items"])
-                                manual_queue.pop(index)
-                                break
+                    override_map = dict(group_overrides.pop(group_key, None) or {})
+                # 合并尚未被 worker 取走的同目录 defer 条目（多版本时可能有多批）。
+                with queue_lock:
+                    kept = []
+                    for entry in manual_queue:
+                        if entry.get("defer") and entry.get("key") == group_key:
+                            entry_override = group_override(entry["items"])
+                            for item in entry["items"]:
+                                path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+                                if path:
+                                    own = dict(entry_override)
+                                    own["manual"] = (item.get("manual") or {}) if isinstance(item, dict) else {}
+                                    override_map[path] = own
+                        else:
+                            kept.append(entry)
+                    manual_queue[:] = kept
                 # P0#2: 已在此前手动整理成功（并移走）的文件不参与本次
                 # 整组闸门——否则它们会被记为"源文件缺失"，整组错误地
                 # 变成 incomplete，而实际上它们已经整理完成。
@@ -1026,14 +1054,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     for item in remaining:
                         item_states[item.path] = "probe_error"
                     return
-                unmatched = any(item.match is None for item in remaining)
-                if unmatched and not (override and override.get("tmdb_id")):
+                unmatched = any(
+                    item.match is None
+                    and not (override_map.get(item.path) or {}).get("tmdb_id")
+                    for item in remaining
+                )
+                if unmatched:
                     auto_stats["skipped"] += 1
                     auto_states[group_key] = {"status": "review", "total": len(remaining)}
                     for item in remaining:
                         item_states[item.path] = "review"
                     return
-                requests = group_requests(remaining, override)
+                # 逐文件套用各自版本子组的 override，避免跨版本覆盖。
+                requests = []
+                for item in remaining:
+                    requests.extend(group_requests([item], override_map.get(item.path)))
                 if not requests:
                     auto_stats["skipped"] += 1
                     auto_states[group_key] = {"status": "review", "total": len(remaining)}
@@ -1173,14 +1208,22 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             if len(live.manual_queue) >= 50:
                 raise HTTPException(status_code=409, detail="待整理队列已满")
             group_key = posixpath.dirname(payload.items[0].path)
-            if (live.auto_states.get(group_key) or {}).get("status") in ("queued", "organizing", "done"):
+            group_status = (live.auto_states.get(group_key) or {}).get("status")
+            # 多版本：同目录允许多批（不同路径）分别入队；仅拒绝正在整理/已整理
+            # 的组，或本批路径已在队列/整理中（重复提交）。
+            duplicated = [
+                item.path for item in payload.items
+                if live.item_states.get(item.path) in ("queued", "organizing")
+            ]
+            if group_status in ("organizing", "done") or duplicated:
                 raise HTTPException(status_code=409, detail="该分组已在整理队列或已整理")
             live.manual_queue.append({
                 "key": group_key,
                 "items": [item.model_dump() for item in payload.items],
                 "defer": bool(payload.defer),
             })
-            live.auto_states[group_key] = {"status": "queued", "total": len(payload.items)}
+            prior_total = (live.auto_states.get(group_key) or {}).get("total", 0) if group_status == "queued" else 0
+            live.auto_states[group_key] = {"status": "queued", "total": prior_total + len(payload.items)}
             for item in payload.items:
                 live.item_states[item.path] = "queued"
         return {"ok": True, "queued": True, "group": group_key}

@@ -158,3 +158,88 @@ def test_manual_source_badge_survives_organize(tmp_path: Path, monkeypatch):
         # 新文件确实落盘且名称含手动片源。
         assert not file.exists()
         assert any("WEB-DL" in p.name for p in root.iterdir())
+
+
+def test_multi_version_defer_override_scoped_per_path(tmp_path: Path, monkeypatch):
+    """同季集两个版本各自 defer 补全不同片源，不能跨版本覆盖。"""
+    root = tmp_path / "lib"
+    root.mkdir()
+    name_a = "My.Show.S01E01.2160p.H.265.DV.10bit.25fps.AAC.mkv"
+    name_b = "My.Show.S01E01.2160p.H.265.HDR10.10bit.50fps.AAC.mkv"
+    file_a = root / name_a
+    file_b = root / name_b
+    file_a.write_bytes(b"x" * 1024)
+    file_b.write_bytes(b"x" * 1024)
+
+    data = tmp_path / "data"
+    data.mkdir()
+    app = create_app(str(data))
+    monkeypatch.setattr("app.main._make_probe", lambda settings, db: FakeProbe())
+    monkeypatch.setattr("app.main._make_tmdb", lambda settings, db: FakeTMDB())
+
+    ready = threading.Event()
+
+    def fake_scan_root(root_path, settings, runner, tmdb, *, on_item=None,
+                       on_group_done=None, **kwargs):
+        match = TMDBMatch(tmdb_id=123, media_type="tv", title="My Show",
+                          year=2020, score=1.0)
+        items = []
+        for f, n in ((file_a, name_a), (file_b, name_b)):
+            it = ScanItem(path=str(f), name=n, size=1024, mtime=1.0,
+                          release=parse_release_name(n), media=dict(MEDIA),
+                          match=match, group_index=len(items) + 1, group_total=2)
+            assert it.release.source == ""
+            items.append(it)
+            if on_item is not None:
+                on_item(it)
+        ready.wait(timeout=10)
+        if on_group_done is not None:
+            on_group_done(items)
+        return {"root": root_path, "mode": "inplace",
+                "items": [i.to_dict() for i in items],
+                "stats": {"total": 2, "probed": 2, "matched": 2}}
+
+    monkeypatch.setattr("app.main.scan_root", fake_scan_root)
+
+    with TestClient(app) as client:
+        assert client.put("/api/settings", json={
+            "roots": [{"name": "lib", "path": str(root)}],
+            "cd2_native": False, "min_size_mb": 0, "scan_interval": 0,
+            "probe_on_scan": True, "strict_validation": True,
+            "tv_template": "{title}.{year}.{season_episode}.{source}.{resolution}.{video_codec_short}.{hdr}.{bit_depth_tag}.{fps_tag}.{audio}",
+        }).status_code == 200
+        job_id = client.post("/api/scan", json={
+            "root": str(root), "mode": "inplace", "auto_organize": True, "fast": True,
+        }).json()["job_id"]
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if len(client.get(f"/api/jobs/{job_id}/partial").json().get("items", [])) >= 2:
+                break
+            time.sleep(0.02)
+
+        # 两个版本子组分别 defer 提交不同片源。
+        for f, src in ((file_a, "WEB-DL"), (file_b, "BluRay")):
+            r = client.post(f"/api/jobs/{job_id}/queue", json={
+                "items": [{"path": str(f), "media_type": "tv", "tmdb_id": 123,
+                           "season": 1, "episode": 1, "manual": {"source": src}}],
+                "defer": True,
+            })
+            assert r.status_code == 200, r.text
+        ready.set()
+
+        deadline = time.time() + 15
+        status = ""
+        while time.time() < deadline:
+            status = client.get(f"/api/jobs/{job_id}").json().get("status")
+            if status in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.02)
+        assert status == "done", status
+
+        result = client.get(f"/api/jobs/{job_id}/result").json()["result"]
+        by_path = {i["path"]: i for i in result["items"]}
+        assert by_path[str(file_a)]["release"]["source"] == "WEB-DL"
+        assert by_path[str(file_b)]["release"]["source"] == "BluRay"
+        assert "WEB-DL" in by_path[str(file_a)]["name"]
+        assert "BluRay" in by_path[str(file_b)]["name"]
