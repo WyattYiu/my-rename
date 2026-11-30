@@ -980,10 +980,13 @@
       if (seasonAction) {
         const group = state.groups.get(seasonAction.dataset.groupId) || [];
         const season = Number(seasonAction.dataset.season);
-        const paths = group.filter((item) => effectiveSeason(item) === season).map((item) => item.path);
+        const vkey = seasonAction.dataset.version;
+        const paths = group
+          .filter((item) => effectiveSeason(item) === season && (vkey == null || versionKey(item) === vkey))
+          .map((item) => item.path);
         if (!paths.length) return;
         state.matchGroupPaths = paths;
-        state.matchScope = "season";
+        state.matchScope = vkey != null ? "version" : "season";
         if (seasonAction.dataset.seasonAction === "match") openMatch(paths[0]);
         if (seasonAction.dataset.seasonAction === "media") openMedia(paths[0]);
         return;
@@ -1032,9 +1035,10 @@
         const row = seasonBox.closest("tr");
         const group = state.groups.get(row.dataset.groupId) || [];
         const season = Number(row.dataset.season);
+        const vkey = row.dataset.version;
         const paths = group.filter((item) => {
           const value = item.release && item.release.season != null ? Number(item.release.season) : -1;
-          return value === season;
+          return value === season && (vkey == null || versionKey(item) === vkey);
         }).map((item) => item.path);
         paths.forEach((path) => {
           if (seasonBox.checked) state.selected.add(path);
@@ -1229,6 +1233,16 @@
     pollTasks();
   }
 
+  // 非终态轮询重建 items 的数据源：运行中任务用增量 partial；已完成任务用
+  // result.items。恢复历史加载的完成任务 partialItems 为空、只有 result，
+  // 若只读 partial 会在有新任务运行时把已完成库的结果（含待确认）整库丢掉。
+  function taskScanItems(task) {
+    if (task.status === "done" && task.result && Array.isArray(task.result.items)) {
+      return task.result.items;
+    }
+    return task.partialItems || [];
+  }
+
   async function pollTasks() {
     if (!isPageVisible()) {
       // 后台标签页暂停请求，5 秒后重试自身，保持调度链不断。
@@ -1270,6 +1284,17 @@
           if (fresh.length || JSON.stringify(task.autoStates) !== previousStates) partialChanged = true;
         }
       }));
+      // 已完成但本页尚未取过 result 的任务：补取 result，供非终态分支重建
+      // items 时保留该库结果（否则新任务一发现文件就会把旧库结果覆盖掉）。
+      await Promise.all(state.scanTasks
+        .filter((task) => task.status === "done" && !task.result)
+        .map(async (task) => {
+          try {
+            const payload = await api(`/api/jobs/${task.jobId}/result`);
+            task.result = payload.result || null;
+            if (task.result) partialChanged = true;
+          } catch (_) {}
+        }));
       if (epoch !== state.scanEpoch) return;
       const done = state.scanTasks.filter((task) => task.status === "done");
       const terminal = state.scanTasks.every((task) => ["done", "error", "cancelled"].includes(task.status));
@@ -1280,7 +1305,7 @@
         const partialItems = [];
         const seenPartial = new Set();
         for (const task of state.scanTasks) {
-          for (const item of task.partialItems || []) {
+          for (const item of taskScanItems(task)) {
             if (!state.appliedPaths.has(item.path) && !seenPartial.has(item.path)) {
               seenPartial.add(item.path);
               item.rootPath = task.path;
@@ -1291,11 +1316,12 @@
         if (partialItems.length) {
           const states = {};
           for (const task of state.scanTasks) {
-            for (const item of task.partialItems || []) {
-              item.autoStatus = (task.itemStates || {})[item.path] || "";
+            const resultStates = (task.result && task.result.item_states) || {};
+            for (const item of taskScanItems(task)) {
+              item.autoStatus = resultStates[item.path] || (task.itemStates || {})[item.path] || "";
             }
-            Object.assign(states, task.autoStates || {});
-            Object.assign(state.itemIssues, task.itemIssues || {});
+            Object.assign(states, task.autoStates || {}, (task.result && task.result.auto_states) || {});
+            Object.assign(state.itemIssues, task.itemIssues || {}, (task.result && task.result.item_issues) || {});
           }
           state.autoStates = states;
           const stats = {
@@ -1926,6 +1952,45 @@
     renderItems();
   }
 
+  // 一季内若存在多个版本签名，按版本拆子组渲染：每个版本有自己的徽标与
+  // 「匹配本版本」入口，手动补全只作用于该版本，避免跨版本覆盖。
+  function renderSeasonFiles(id, season, seasonItems, alt, rootExpand) {
+    const versions = new Map();
+    for (const item of seasonItems) {
+      const vk = versionKey(item);
+      if (!versions.has(vk)) versions.set(vk, []);
+      versions.get(vk).push(item);
+    }
+    if (versions.size <= 1) return seasonItems.map((item) => fileRow(item, true, alt)).join("");
+    let html = "";
+    let index = 0;
+    for (const [vk, items] of versions) {
+      index += 1;
+      const versionId = `${id}:s${season}:v${index}`;
+      const vCollapsed = rootExpand === "closed" ? true
+        : rootExpand === "open" ? false
+        : state.collapsedSeasons.has(versionId);
+      const rep = items.find((i) => i.media) || items[0];
+      const rv = (rep.media || {}).video || {};
+      const rh = rv.hdr || {};
+      const tags = [sourceLabel(rep.release || {}), rv.resolution, rh.display || rh.label, fpsTag(rv.fps_text || rv.fps)].filter(Boolean);
+      html += `<tr class="season-head version-head" data-season-id="${versionId}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
+        <td colspan="8">
+          <button class="season-toggle" data-season-toggle="${versionId}">${vCollapsed ? "▸" : "▾"} 版本 ${index}</button>
+          <input type="checkbox" data-season-select aria-label="选择版本 ${index}" class="season-check"${items.every(itemOrganized) ? " disabled" : ""}>
+          <span class="badge group-file-count">${items.length} 个文件</span>
+          ${tags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}
+          <span class="season-actions">
+            <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}"${items.every(itemOrganized) ? " disabled" : ""}>匹配本版本</button>
+            <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">信息</button>
+          </span>
+        </td>
+      </tr>`;
+      if (!vCollapsed) html += items.map((item) => fileRow(item, true, alt)).join("");
+    }
+    return html;
+  }
+
   function groupHtml(id, key, group) {
     const alt = Number(String(id).replace(/\D/g, "")) % 2 === 1;
     const representative = group.find((item) => item.match && item.match.poster_url) || group.find((item) => item.match) || group[0];
@@ -1957,6 +2022,8 @@
     if (video.fps_text || video.fps) badges.push(`<span class="badge">${esc(fpsTag(video.fps_text || video.fps))}</span>`);
     if (bestAudio.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(bestAudio.label))}</span>`);
     if (match && (match.platforms || []).length) badges.push(`<span class="badge web" title="TMDB 播放平台">${esc(match.platforms.join(" / "))}</span>`);
+    const versionCount = isTv ? new Set(group.map(versionKey)).size : 1;
+    if (versionCount > 1) badges.push(`<span class="badge web" title="同一季集存在多个 release 版本，按版本子组分别匹配/补全">${versionCount} 版本</span>`);
     if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
     if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
     const matchLine = match
@@ -2044,7 +2111,7 @@
               </span>
             </td>
           </tr>`;
-          if (!seasonCollapsed) fileRows += seasonItems.map((item) => fileRow(item, true, alt)).join("");
+          if (!seasonCollapsed) fileRows += renderSeasonFiles(id, season, seasonItems, alt, rootExpand);
         }
       } else {
         fileRows = group.map((item) => fileRow(item, false, alt, true)).join("");
@@ -2196,18 +2263,26 @@
     $("#match-year").value = override.year || match.year || release.year || "";
     const showScope = state.matchScope === "show";
     const seasonScope = state.matchScope === "season";
+    const versionScope = state.matchScope === "version";
     const groupLabel = (match.media_type || release.media_type) === "tv" ? "整剧匹配" : "本组匹配";
     $("#match-scope").textContent = showScope
       ? `${groupLabel} · ${editedTargetCount} 个文件`
       : seasonScope
         ? `单季匹配 · Season ${override.season || release.season || "?"} · ${editedTargetCount} 个文件`
-        : "单文件匹配";
+        : versionScope
+          ? `单版本匹配 · ${editedTargetCount} 个文件`
+          : "单文件匹配";
     $("#match-season").value = override.season || release.season || "";
     $("#match-episode").value = override.episode || release.episode || "";
     $("#match-season").closest(".field").classList.toggle("hidden", showScope);
-    $("#match-episode").closest(".field").classList.toggle("hidden", showScope || seasonScope);
+    $("#match-episode").closest(".field").classList.toggle("hidden", showScope || seasonScope || versionScope);
     $("#match-title-override").value = override.title || "";
-    fillManualFields(override.manual || {}, item);
+    // 整剧/整季只应用 TMDB/标题/年份/季集；技术字段按版本子组或单文件补全，
+    // 避免把某一版本的片源/HDR/帧率套到其它版本。
+    const identityOnly = showScope || seasonScope;
+    const manualBox = $("#match-manual-fields");
+    if (manualBox) manualBox.classList.toggle("hidden", identityOnly);
+    fillManualFields(identityOnly ? {} : (override.manual || {}), item);
     $("#match-results").innerHTML = "";
     $("#match-selected").classList.add("hidden");
     $("#match-modal").showModal();
@@ -2542,7 +2617,9 @@
     const titleOverride = $("#match-title-override").value.trim();
     const type = $("#match-type").value;
     const year = $("#match-year").value;
-    const manual = readManualFields();
+    // 整剧/整季为身份-only 作用域，不携带技术字段手动补全（多版本安全）。
+    const identityOnly = state.matchScope === "show" || state.matchScope === "season";
+    const manual = identityOnly ? {} : readManualFields();
     const deferGroup = state.matchScope !== "file";
     const scope = state.matchScope || (editedTargets.length > 1 ? "show" : "file");
     const immediateGroupKey = dirname(editedTargets[0]);
@@ -2581,6 +2658,7 @@
       const targets = editedTargets;
       const seasonScope = scope === "season";
       const showScope = scope === "show";
+      const versionScope = scope === "version";
       for (const target of targets) {
         const row = state.items.find((entry) => entry.path === target);
         const existing = state.overrides.get(target) || {};
@@ -2592,11 +2670,11 @@
           year: candidate.year || (year ? Number(year) : undefined),
           season: seasonScope
             ? (season === "" ? undefined : Number(season))
-            : (showScope ? existing.season : (season === "" ? undefined : Number(season))),
-          episode: showScope || seasonScope
+            : (showScope || versionScope ? existing.season : (season === "" ? undefined : Number(season))),
+          episode: showScope || seasonScope || versionScope
             ? existing.episode
             : (episode === "" ? undefined : Number(episode)),
-          manual,
+          manual: identityOnly ? (existing.manual || {}) : manual,
         });
         if (row) {
           row.match = { ...candidate, title: titleOverride || candidate.title, score: 1 };
@@ -2609,6 +2687,7 @@
       const targets = editedTargets;
       const seasonScope = scope === "season";
       const showScope = scope === "show";
+      const versionScope = scope === "version";
       if (hasEdits) {
         for (const target of targets) {
           const existing = state.overrides.get(target) || {};
@@ -2619,16 +2698,17 @@
             year: year ? Number(year) : undefined,
             season: seasonScope
               ? (season === "" ? undefined : Number(season))
-              : (showScope ? existing.season : (season === "" ? undefined : Number(season))),
-            episode: showScope || seasonScope
+              : (showScope || versionScope ? existing.season : (season === "" ? undefined : Number(season))),
+            episode: showScope || seasonScope || versionScope
               ? existing.episode
               : (episode === "" ? undefined : Number(episode)),
-            manual,
+            manual: identityOnly ? (existing.manual || {}) : manual,
           });
         }
-      } else {
+      } else if (!identityOnly) {
         targets.forEach((target) => deleteOverride(target));
       }
+      // 身份-only 作用域无编辑时保留各文件已有 override（含版本子组补全）。
       await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
     }
     queueResult = await queueConfirmedGroup(editedTargets, deferGroup);
@@ -3038,6 +3118,25 @@
     if (!release) return "";
     if (release.remux && (release.source === "BluRay" || !release.source)) return "BluRay Remux";
     return release.source || "";
+  }
+
+  // 版本签名：同一季集下不同 release（片源/HDR/帧率/分辨率等）视为独立版本。
+  // 只用文件自身的解析/探测值，不含手动 override，保证版本划分稳定。
+  function versionKey(item) {
+    const release = (item && item.release) || {};
+    const video = ((item && item.media) || {}).video || {};
+    const hdr = video.hdr || {};
+    const audios = ((item && item.media) || {}).audios || [];
+    const best = audios[((item && item.media) || {}).best_audio_index] || audios[0] || {};
+    return [
+      sourceLabel(release),
+      video.resolution || "",
+      video.codec_short || video.codec || "",
+      hdr.display || hdr.label || "",
+      video.bit_depth ? `${video.bit_depth}bit` : "",
+      fpsTag(video.fps_text || video.fps),
+      best.label || "",
+    ].join("|");
   }
 
   // 片源徽标/展示的有效值：手动选择 > 文件名解析 > 新文件名（已整理条目
