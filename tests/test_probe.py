@@ -386,11 +386,18 @@ def test_probe_remote_mediainfo_fallback_on_ffprobe_failure(monkeypatch):
 
     monkeypatch.setattr("app.probe.ffprobe.run", fake_run)
     monkeypatch.setattr("app.probe.mediainfo.run", fake_mi)
-    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8, deep_hdr="off")
+    deep_calls = []
+    monkeypatch.setattr(
+        "app.probe.ffprobe.deep_hdr_scan",
+        lambda url, timeout=120: deep_calls.append(url) or (_ for _ in ()).throw(AssertionError("不应触发深度扫描")),
+    )
+    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8)
     data = runner.probe_remote("/x/剧.S01E01.mkv", "http://cd2/stream")
     assert data["video"]["resolution"] == "2160p"
     # 兜底来源要写进 warnings，前端日志能看到。
     assert any("MediaInfo" in w for w in data.get("warnings", []))
+    # ffprobe 已失败：不得再走深度 HDR 帧扫描（避免每文件再拖最长 70s）。
+    assert deep_calls == []
 
 
 def test_probe_remote_mediainfo_fallback_failure_still_raises(monkeypatch):

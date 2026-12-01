@@ -252,7 +252,10 @@ class ProbeRunner:
                     errors.append("已用 MediaInfo 直读 HTTP 兜底（缺少 ffprobe 级字段）")
         deep = None
         deep_probed = False
-        if self._needs_deep(ff_data, None, path):
+        # ffprobe 整体失败（走了 MediaInfo 兜底）时跳过深度 HDR 帧扫描：
+        # 它同样走 ffprobe 读同一条流，几乎必然再失败，且重试链最长可拖
+        # 10+20+40 秒/文件。HDR 信息以 MediaInfo 解析结果为准并在 warnings 注明。
+        if ff_data is not None and self._needs_deep(ff_data, None, path):
             try:
                 deep = _ffprobe_with_timeout_retry(
                     lambda timeout: ffprobe.deep_hdr_scan(url, timeout=timeout),
