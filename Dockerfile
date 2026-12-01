@@ -8,13 +8,19 @@
 #   * other architectures fall back to apt ffmpeg + MediaInfo.
 # MediaInfo 26.10 is installed from MediaArea for HDR Vivid / Audio Vivid fixes.
 
+# Optional apt mirror override: pass --build-arg APT_MIRROR=mirrors.aliyun.com
+# when the default archive is unreachable from the build network.
+ARG APT_MIRROR=archive.ubuntu.com
+
 # ---------------------------------------------------------------------------
 # Stage 1: build the Python virtualenv (build-only tooling stays here).
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS venv-builder
 
+ARG APT_MIRROR
 ENV DEBIAN_FRONTEND=noninteractive
-RUN if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+RUN sed -i "s|http://archive.ubuntu.com|http://${APT_MIRROR}|g; s|http://security.ubuntu.com|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
         sed -i 's/^Components: .*/Components: main universe restricted multiverse/' /etc/apt/sources.list.d/ubuntu.sources; \
     fi \
     && apt-get update \
@@ -34,9 +40,56 @@ RUN /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
               /opt/venv/bin/pip /opt/venv/bin/pip3 /opt/venv/bin/pip3.12
 
 # ---------------------------------------------------------------------------
-# Stage 2: runtime.
+# Stage 2: build a minimal ffprobe for amd64.
+#
+# Full demuxer/decoder coverage (same HDR side-data precision as the apt
+# build: Dolby Vision RPU / HDR10+ SEI / mastering display all live in
+# avcodec/avformat), but no avdevice/avfilter/encoders/muxers and no external
+# libs — exactly the parts that dragged in LLVM / mesa / ICU / flite / X11.
+# Version is pinned to 6.1.1, the same major the apt image used, so probing
+# behavior matches pre-slim releases. gnutls keeps https direct links working.
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04 AS ffprobe-builder
+
+ARG APT_MIRROR
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i "s|http://archive.ubuntu.com|http://${APT_MIRROR}|g; s|http://security.ubuntu.com|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential pkg-config nasm xz-utils curl ca-certificates \
+        libgnutls28-dev libz-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG FFMPEG_VERSION=6.1.1
+ARG FFMPEG_SHA256=8684f4b00f94b85461884c3719382f1261f0d9eb3d59640a1f4ac0873616f968
+RUN set -eux; \
+    curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o /tmp/ffmpeg.tar.xz; \
+    echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c -; \
+    mkdir -p /tmp/ffsrc; \
+    tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffsrc --strip-components=1; \
+    cd /tmp/ffsrc; \
+    ./configure \
+        --disable-ffmpeg --disable-ffplay --enable-ffprobe \
+        --disable-doc --disable-debug \
+        --disable-static --enable-shared \
+        --disable-autodetect --enable-gnutls --enable-zlib \
+        --disable-avdevice --disable-avfilter --disable-postproc \
+        --disable-encoders --disable-muxers \
+        --extra-cflags="-Os" \
+    && make -j"$(nproc)" ffprobe \
+    && make install-progs install-libs \
+    && ldconfig; \
+    ffprobe -version | head -1; \
+    rm -rf /tmp/ffsrc /tmp/ffmpeg.tar.xz
+
+# ---------------------------------------------------------------------------
+# Stage 3: runtime.
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04
+
+ARG APT_MIRROR
+ARG TARGETARCH
+ARG MEDIAINFO_VERSION=26.10
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -47,9 +100,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DATA_DIR=/data \
     PORT=8099
 
-# Runtime-only apt set: no ffmpeg here on amd64 (static ffprobe below), no
-# python3-venv / python3-pip (venv is copied from the builder stage).
-RUN if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+# Runtime-only apt set: no ffmpeg on amd64 (minimal ffprobe built in stage 2);
+# no python3-venv / python3-pip (venv is copied from the builder stage).
+RUN sed -i "s|http://archive.ubuntu.com|http://${APT_MIRROR}|g; s|http://security.ubuntu.com|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
         sed -i 's/^Components: .*/Components: main universe restricted multiverse/' /etc/apt/sources.list.d/ubuntu.sources; \
     fi \
     && apt-get update \
@@ -65,8 +119,6 @@ RUN if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-ARG TARGETARCH
-ARG MEDIAINFO_VERSION=26.10
 # Precision first: Ubuntu 24.04 ships MediaInfo 24.01; install the current
 # MediaInfo CLI + libs from MediaArea for HDR Vivid / Audio Vivid fixes.
 RUN set -eux; \
@@ -84,21 +136,14 @@ RUN set -eux; \
     fi; \
     mediainfo --Version
 
-# ffprobe: pinned static build on amd64 (self-contained, no libavfilter tree);
-# apt ffmpeg elsewhere. Checksum pins the exact upstream tarball so a silent
-# upstream re-roll fails the build instead of shipping unverified bytes.
-ARG FFPROBE_STATIC_URL=https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
-ARG FFPROBE_STATIC_SHA256=abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
+# ffprobe: minimal self-built 6.1.1 on amd64 (see builder stage); apt ffmpeg
+# on other architectures.
+COPY --from=ffprobe-builder /usr/local/bin/ffprobe /usr/local/bin/ffprobe
+COPY --from=ffprobe-builder /usr/local/lib/ /usr/local/lib/
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     if [ "$arch" = "amd64" ]; then \
-        curl -fsSL "$FFPROBE_STATIC_URL" -o /tmp/ffstatic.tar.xz; \
-        echo "$FFPROBE_STATIC_SHA256  /tmp/ffstatic.tar.xz" | sha256sum -c -; \
-        mkdir -p /tmp/ffstatic /usr/local/share/ffprobe; \
-        tar -xJf /tmp/ffstatic.tar.xz -C /tmp/ffstatic; \
-        install -m 0755 /tmp/ffstatic/ffmpeg-*-amd64-static/ffprobe /usr/local/bin/ffprobe; \
-        install -m 0644 /tmp/ffstatic/ffmpeg-*-amd64-static/GPLv3.txt /usr/local/share/ffprobe/GPLv3.txt; \
-        rm -rf /tmp/ffstatic /tmp/ffstatic.tar.xz; \
+        ldconfig; \
     else \
         apt-get update; \
         apt-get install -y --no-install-recommends ffmpeg; \
