@@ -182,6 +182,15 @@ class ProbeRunner:
             self.ffprobe_timeout,
         )
 
+    def _remote_mediainfo(self, url: str) -> dict | None:
+        """MediaInfo over HTTP: reads far less than ffprobe's analyse pass and
+        usually succeeds when ffprobe times out or chokes on the stream."""
+        try:
+            data = mediainfo.run(url, timeout=self.timeout)
+        except ProbeError:
+            return None
+        return data if data and mediainfo.tracks(data) else None
+
     # ------------------------------------------------------------------
     def probe_remote(
         self,
@@ -206,25 +215,41 @@ class ProbeRunner:
                 return cached
         errors: list[str] = []
         ff_data = None
+        mi_data = None
         try:
             ff_data = self._remote_ffprobe(path, url)
         except ProbeError as exc:
             if refetch_url is None or not is_forbidden_error(exc):
-                raise ProbeError(f"CD2 远程探测失败：{exc}") from exc
-            log.warning("probe stream rejected (403) for %s; retrying with a fresh URL", path)
-            try:
-                url = refetch_url()
-            except Exception as fetch_exc:
-                raise ProbeError(
-                    f"CD2 远程探测失败：{exc}（重取直链也失败：{fetch_exc}）"
-                ) from fetch_exc
-            try:
-                ff_data = self._remote_ffprobe(path, url)
-            except ProbeError as exc2:
-                raise ProbeError(
-                    f"CD2 远程探测失败：{exc2}（已换新直链重试一次仍 403，"
-                    "可能是 115 限流或文件无读取权限；稍后会自动退避重试）"
-                ) from exc2
+                # ffprobe 失败不直接判死：MediaInfo 直读 HTTP 兜底，读取量
+                # 更小，超时/流异常时经常仍能拿到轨道与 HDR 元数据。
+                mi_data = self._remote_mediainfo(url)
+                if mi_data is None:
+                    raise ProbeError(f"CD2 远程探测失败：{exc}") from exc
+                log.warning(
+                    "ffprobe failed for %s (%s); MediaInfo HTTP fallback used",
+                    path, exc,
+                )
+                errors.append(f"ffprobe: {exc}")
+                errors.append("已用 MediaInfo 直读 HTTP 兜底（缺少 ffprobe 级字段）")
+            else:
+                log.warning("probe stream rejected (403) for %s; retrying with a fresh URL", path)
+                try:
+                    url = refetch_url()
+                except Exception as fetch_exc:
+                    raise ProbeError(
+                        f"CD2 远程探测失败：{exc}（重取直链也失败：{fetch_exc}）"
+                    ) from fetch_exc
+                try:
+                    ff_data = self._remote_ffprobe(path, url)
+                except ProbeError as exc2:
+                    mi_data = self._remote_mediainfo(url)
+                    if mi_data is None:
+                        raise ProbeError(
+                            f"CD2 远程探测失败：{exc2}（已换新直链重试一次仍 403，"
+                            "可能是 115 限流或文件无读取权限；稍后会自动退避重试）"
+                        ) from exc2
+                    errors.append(f"ffprobe: {exc2}")
+                    errors.append("已用 MediaInfo 直读 HTTP 兜底（缺少 ffprobe 级字段）")
         deep = None
         deep_probed = False
         if self._needs_deep(ff_data, None, path):
@@ -252,7 +277,7 @@ class ProbeRunner:
         info = merge_media_info(
             path,
             ff_data,
-            None,
+            mi_data,
             deep=deep,
             prefer_lang=self.prefer_lang,
             size=int(size),

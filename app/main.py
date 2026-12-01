@@ -722,11 +722,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 job.scan_stage = stage
                 job.current_file = path
 
-        def on_probe_backoff(streak, delay):
+        def on_probe_backoff(streak, delay, reason=""):
             job = job_holder.get("job")
             if job is not None:
-                job.message = f"连续探测异常 {streak} 次，冷却 {int(delay)} 秒"
-                job.alert = f"检测到连续探测异常，已冷却 {int(delay)} 秒（第 {streak} 次）"
+                suffix = f"：{reason}" if reason else ""
+                job.message = f"连续探测异常 {streak} 次，冷却 {int(delay)} 秒{suffix}"
+                job.alert = (
+                    f"检测到连续探测异常，已冷却 {int(delay)} 秒（第 {streak} 次）{suffix}"
+                )
 
         def on_probe_halt(streak):
             job = job_holder.get("job")
@@ -745,6 +748,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         def run(progress, cancel_event):
             runner = _make_probe(snapshot, db)
             tmdb = _make_tmdb(snapshot, db)
+            # 探测环境进任务日志：用户排查"为什么探测失败"时能看到引擎版本
+            # 与读取量（例如静态 ffprobe 与 apt 版行为差异）。
+            progress(
+                0, 0,
+                f"探测环境 ffprobe={ff.ffprobe_version()} / mediainfo={mi.mediainfo_version()}"
+                f" / 远程单次读取 {int(snapshot.data.get('probe_read_mb_remote', 24))}MB"
+                f" / ffprobe超时 {float(snapshot.data.get('ffprobe_timeout', 10)):g}s",
+            )
             processed_paths: set[str] = set()
             # 改名成功后按源路径记录新文件名/解析结果，供扫描收尾时刷新
             # result.items——否则已整理条目仍带旧 release/proposed，手动补全

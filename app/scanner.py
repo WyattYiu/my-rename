@@ -569,7 +569,7 @@ def scan_cd2(
     on_discovered: Callable[[int], None] | None = None,
     live_settings: Settings | None = None,
     pause_event=None,
-    on_probe_backoff: Callable[[int, float], None] | None = None,
+    on_probe_backoff: Callable[..., None] | None = None,
     on_probe_halt: Callable[[int], None] | None = None,
     on_probe_recovered: Callable[[], None] | None = None,
 ) -> dict:
@@ -810,7 +810,8 @@ def scan_cd2(
                 probe_streak += 1
                 delay = probe_waits[min(probe_streak, len(probe_waits)) - 1]
                 if on_probe_backoff is not None:
-                    on_probe_backoff(probe_streak, delay)
+                    # 带上最近一次失败原因（截断），让前端冷却提示不再是黑盒。
+                    on_probe_backoff(probe_streak, delay, str(error)[:200])
                 _paced_sleep(delay, pause_event, cancel_event)
                 if probe_streak >= len(probe_waits):
                     if on_probe_halt is not None:

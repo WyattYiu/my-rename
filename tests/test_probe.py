@@ -351,7 +351,7 @@ def test_probe_remote_retries_with_fresh_url_on_403(monkeypatch):
 
 
 def test_probe_remote_no_refetch_raises_cleanly(monkeypatch):
-    """未提供 refetch 或非 403 错误时保持原失败行为。"""
+    """未提供 refetch 或非 403 错误时保持原失败行为（MediaInfo 兜底也失败）。"""
     from app.probe import ProbeRunner
     from app.probe.ffprobe import ProbeError
 
@@ -361,11 +361,54 @@ def test_probe_remote_no_refetch_raises_cleanly(monkeypatch):
         calls.append(url)
         raise ProbeError("connection reset by peer")
 
+    def fake_mi(url, timeout=30):
+        raise ProbeError("mediainfo failed")
+
     monkeypatch.setattr("app.probe.ffprobe.run", fake_run)
+    monkeypatch.setattr("app.probe.mediainfo.run", fake_mi)
     runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8)
     with pytest.raises(ProbeError):
         runner.probe_remote("/x/f.mkv", "url", refetch_url=lambda: "new")
     assert calls == ["url"]  # 非 403 不重试
+
+
+def test_probe_remote_mediainfo_fallback_on_ffprobe_failure(monkeypatch):
+    """ffprobe 失败（超时/流异常）时用 MediaInfo 直读 HTTP 兜底，不再整文件判死。"""
+    from app.probe import ProbeRunner
+    from app.probe.ffprobe import ProbeError
+
+    def fake_run(url, timeout=30, read_mb=64):
+        raise ProbeError("ffprobe 超时（10s）")
+
+    def fake_mi(url, timeout=30):
+        assert url == "http://cd2/stream", url
+        return _mi()
+
+    monkeypatch.setattr("app.probe.ffprobe.run", fake_run)
+    monkeypatch.setattr("app.probe.mediainfo.run", fake_mi)
+    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8, deep_hdr="off")
+    data = runner.probe_remote("/x/剧.S01E01.mkv", "http://cd2/stream")
+    assert data["video"]["resolution"] == "2160p"
+    # 兜底来源要写进 warnings，前端日志能看到。
+    assert any("MediaInfo" in w for w in data.get("warnings", []))
+
+
+def test_probe_remote_mediainfo_fallback_failure_still_raises(monkeypatch):
+    """两个引擎都失败时保持失败并携带 ffprobe 原因。"""
+    from app.probe import ProbeRunner
+    from app.probe.ffprobe import ProbeError
+
+    monkeypatch.setattr(
+        "app.probe.ffprobe.run",
+        lambda url, timeout=30, read_mb=64: (_ for _ in ()).throw(ProbeError("超时")),
+    )
+    monkeypatch.setattr(
+        "app.probe.mediainfo.run",
+        lambda url, timeout=30: (_ for _ in ()).throw(ProbeError("mediainfo failed")),
+    )
+    runner = ProbeRunner(cache=None, read_mb=8, read_mb_remote=8)
+    with pytest.raises(ProbeError, match="CD2 远程探测失败"):
+        runner.probe_remote("/x/f.mkv", "url")
 
 
 def test_is_forbidden_error():
