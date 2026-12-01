@@ -541,10 +541,12 @@ body.has-selection .toast-wrap { bottom: 70px; }
 .scan-roots { display: flex; flex-wrap: wrap; gap: 6px 14px; }
 .scan-roots label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
 .scan-tasks { display: grid; gap: 6px; margin-top: 10px; }
-.scan-task { display: grid; grid-template-columns: 90px minmax(120px, 220px) minmax(0, 1fr) 70px; gap: 8px; align-items: center; padding: 7px 9px; border: 1px solid var(--line-soft); border-radius: 8px; font-size: 11.5px; }
+.scan-task { display: grid; grid-template-columns: 90px minmax(120px, 220px) minmax(0, 1fr) 70px auto; gap: 8px; align-items: center; padding: 7px 9px; border: 1px solid var(--line-soft); border-radius: 8px; font-size: 11.5px; }
 .scan-task .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scan-task .bar { height: 5px; border-radius: 4px; background: rgba(255,255,255,.06); overflow: hidden; }
 .scan-task .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .25s; }
+.scan-log-box { margin: 6px 0 2px; max-height: 220px; overflow: auto; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: rgba(0,0,0,.35); color: rgba(226,232,240,.82); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
+.file-error-line { margin-top: 3px; color: #fca5a5; font-size: 10.5px; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Visible template field library */
 .field-library { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line-soft); }

@@ -21,6 +21,7 @@
     scanModes: new Map(),
     scanTargets: new Map(),
     scanFastRoots: new Set(),
+    scanLogsOpen: new Set(),
     scanTargetPath: "",
     scanRunning: false,
     scanEpoch: 0,
@@ -1120,13 +1121,28 @@
     box.innerHTML = state.scanTasks.map((task) => {
       const pct = task.total > 0 ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
       const status = jobStatusLabel(task.status);
+      const logsOpen = state.scanLogsOpen.has(task.path);
+      const logs = (task.logs || []).slice(-200);
       return `<div class="scan-task">
         <span class="status-pill ${task.status === "done" ? "done" : task.status === "error" ? "error" : ""}">${esc(status)}</span>
         <span class="name" title="${esc(task.path)}">${esc(task.name)} <span class="muted">· ${task.mode === "organize" ? "目录整理" : "原地"}</span></span>
         <span class="bar"><i style="width:${pct}%"></i></span>
         <span class="muted">${task.done || 0}/${task.total || 0}</span>
-      </div>${task.error ? `<div class="errtxt" style="font-size:10px">${esc(task.error)}</div>` : ""}${state.restartLost && state.restartLost[task.path] ? `<div class="probe-alert warn" style="font-size:10px">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}`;
+        <button class="btn tiny ghost" data-task-logs="${esc(task.path)}" title="展开/收起任务日志">${logsOpen ? "收日志" : "日志"}</button>
+      </div>${task.error ? `<div class="errtxt" style="font-size:10px">${esc(task.error)}</div>` : ""}${state.restartLost && state.restartLost[task.path] ? `<div class="probe-alert warn" style="font-size:10px">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}${logsOpen ? `<pre class="scan-log-box" data-scan-log-box>${esc(logs.join("\n") || "暂无日志")}</pre>` : ""}`;
     }).join("");
+    box.querySelectorAll("[data-task-logs]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const path = btn.dataset.taskLogs;
+        if (state.scanLogsOpen.has(path)) state.scanLogsOpen.delete(path);
+        else state.scanLogsOpen.add(path);
+        renderScanTasks();
+        const open = box.querySelector("[data-scan-log-box]");
+        if (open) open.scrollTop = open.scrollHeight;
+      });
+    });
+    const openBox = box.querySelector("[data-scan-log-box]");
+    if (openBox) openBox.scrollTop = openBox.scrollHeight;
   }
 
   function clearRootScanState(rootPath) {
@@ -2127,7 +2143,7 @@
             <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${seasonText ? `${esc(seasonText)} · ` : ""}${countText}</span></div>
             <div class="group-meta">${matchLine}</div>
             <div class="group-path copyable" data-copy="${esc(groupPath)}" data-copy-label="路径" title="点击复制路径">${esc(groupPath)}</div>
-            <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err">探测异常</span>`)}</div>
+            <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err" title="${esc(representative.error || state.itemIssues[representative.path] || "")}">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
             ${group.some((item) => item.error || state.itemIssues[item.path]) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
@@ -2152,7 +2168,8 @@
       <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
       <td colspan="6">
         <div class="file-lines">
-          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}</div>
+          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}${item.error ? `<span class="badge err" title="${esc(item.error)}">探测失败</span>` : ""}</div>
+          ${item.error ? `<div class="file-error-line" title="${esc(item.error)}">探测失败：${esc(item.error.length > 160 ? item.error.slice(0, 160) + "…" : item.error)}</div>` : ""}
           <div class="file-name-line new ${same ? "same" : ""}"><span class="fl-label">新文件名：</span>${newName ? `<span class="copyable" data-copy="${esc(newName)}" data-copy-label="新文件名" title="点击复制新文件名">${esc(newName)}</span>` : `<span class="muted">需要 TMDB 匹配</span>`}</div>
           <div class="file-target-line"><span class="fl-label">新目录：</span>${newDir ? `<span class="copyable" data-copy="${esc(newDir)}" data-copy-label="新目录" title="点击复制新目录">${esc(newDir)}</span>` : `<span class="muted">待定</span>`}</div>
           <div class="file-path-line"><span class="fl-label">原目录：</span><span class="copyable" data-copy="${esc(oldDir)}" data-copy-label="原目录" title="点击复制原目录">${esc(oldDir)}</span><span class="file-time" title="文件大小 · 扫描识别时间（本工具时钟）">${item.size ? fmtSize(item.size) + " · " : ""}${item.seen_at ? fmtDate(item.seen_at) : ""}</span></div>
