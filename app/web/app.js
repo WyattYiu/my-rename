@@ -2585,7 +2585,15 @@
     const organizeScope = state.matchScope === "organize";
     const groupLabel = (match.media_type || release.media_type) === "tv" ? "整剧匹配" : "本组匹配";
     $("#match-eyebrow").textContent = organizeScope ? "ORGANIZE FIELDS" : "TMDB MATCH";
-    $("#match-title").textContent = organizeScope ? `${basename(displayDir(item))} · 整理字段` : item.name;
+    // 多文件范围（整剧/整季/多版本）标题显示组名而不是代表集文件名：
+    // 单个文件名会让人以为这次匹配只作用于这个文件。
+    const groupRep = (state.matchGroupPaths || []).map((p) => itemAt(p)).find(Boolean) || item;
+    const groupDir = displayDir(groupRep || item);
+    $("#match-title").textContent = organizeScope
+      ? `${basename(displayDir(item))} · 整理字段`
+      : (state.matchGroupPaths && state.matchGroupPaths.length > 1)
+        ? `${basename(groupDir)}（${editedTargetCount} 个文件）`
+        : item.name;
     $("#match-tmdb-id").value = match.tmdb_id || override.tmdb_id || "";
     $("#match-query").value = override.title || match.title || release.title || "";
     $("#match-type").value = override.media_type || match.media_type || release.media_type || "movie";
