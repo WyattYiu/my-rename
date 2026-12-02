@@ -89,6 +89,7 @@ function loadApp() {
       state, versionKey, versionGroups, versionSummary, seasonVersionItems,
       renderSeasonFiles, groupHtml, mergeManualEdits, openMatch, saveMatch,
       rebuildItemIndexes, clearRootScanState, toggleGroupCollapse,
+      readManualFieldEdits,
       setHooks(hooks) {
         if (hooks.api) api = hooks.api;
         if (hooks.refreshProposedBatch) refreshProposedBatch = hooks.refreshProposedBatch;
@@ -337,4 +338,30 @@ test('toggle group inside expand-all mode collapses only the clicked group', () 
   assert.equal(app.state.collapsedGroups.has('k1'), true, 'clicked group collapses');
   assert.equal(app.state.expandedGroups.has('k2'), true,
     'other groups stay expanded instead of falling back to default collapsed');
+});
+
+test('mixed field: explicitly picking a value unifies files even when it equals the representative value', () => {
+  const { app, element } = loadApp();
+  // 混合字段：初始为空（各文件保留原值）
+  app.state.matchMixed = new Set(['fps_tag']);
+  app.state.matchAuto = { fps_tag: '50fps' };
+  app.state.matchManualInitial = { fps_tag: '' };
+  // 用户明确选择与代表值相同的 50fps —— 必须按「统一为 50fps」生效，
+  // 不能转成 null（各文件保留原值）
+  element('match-fps').value = '50fps';
+  let edits = app.readManualFieldEdits();
+  assert.equal(edits.fps_tag, '50fps');
+  // 非混合字段：重新选回代表值仍视为未修改（不变更）
+  app.state.matchMixed = new Set();
+  app.state.matchAuto = { source: 'WEB-DL' };
+  app.state.matchManualInitial = { source: 'WEB-DL' };
+  element('match-source').value = 'WEB-DL';
+  edits = app.readManualFieldEdits();
+  assert.equal(edits.source, undefined);
+  // 混合字段不选（保持空）→ 不产生任何编辑
+  app.state.matchMixed = new Set(['fps_tag']);
+  app.state.matchManualInitial = { fps_tag: '' };
+  element('match-fps').value = '';
+  edits = app.readManualFieldEdits();
+  assert.equal(edits.fps_tag, undefined);
 });

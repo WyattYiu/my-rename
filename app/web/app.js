@@ -804,7 +804,7 @@
         cancelButton.disabled = true;
         cancelButton.textContent = "中断中…";
         api(`/api/jobs/${cancelButton.dataset.rootCancel}/cancel`, { method: "POST", body: {} })
-          .then(() => { toast("已请求中断"); pollTasks(); })
+          .then(() => { toast("已请求中断，下次扫描将全量重探"); pollTasks(); })
           .catch((error) => {
             toast(error.message, true);
             // 中断请求失败要恢复按钮，否则只有等下一次渲染才能再点。
@@ -1290,7 +1290,7 @@
     for (const task of active) state.forceRescan.add(task.path);
     saveScanConfig();
     await Promise.all(active.map((task) => api(`/api/jobs/${task.jobId}/cancel`, { method: "POST", body: {} }).catch(() => null)));
-    toast("已请求中断全部任务");
+    toast("已请求中断全部任务，下次扫描将全量重探");
     pollTasks();
   }
 
@@ -2496,9 +2496,16 @@
     const edits = {};
     const auto = state.matchAuto || {};
     const initial = state.matchManualInitial || {};
+    const mixed = state.matchMixed || new Set();
     for (const [id, key] of MANUAL_FIELDS) {
       const value = $("#" + id).value.trim();
       if (value === String(initial[key] || "")) continue;
+      // 混合字段初始为空：用户明确选择任何值（哪怕与代表值相同）都是
+      // 「统一为该值」的意图，不能转成 null（各文件保留原值）。
+      if (mixed.has(key)) {
+        if (value) edits[key] = value;
+        continue;
+      }
       edits[key] = value && value !== (auto[key] || "") ? value : null;
     }
     return edits;
@@ -2576,7 +2583,7 @@
       ? `当前匹配：<strong>${esc(override.title || match.title || release.title || "未匹配")}</strong>（${match.year || override.year || release.year || "年份未知"}${match.tmdb_id || override.tmdb_id ? ` · TMDB ${match.tmdb_id || override.tmdb_id}` : ""}，仅修改整理字段）`
       : "";
     $("#btn-match-clear").classList.toggle("hidden", organizeScope);
-    $("#btn-match-save").textContent = organizeScope ? "生成整理预览" : "使用此匹配";
+    $("#btn-match-save").textContent = organizeScope ? "生成整理预览" : "保存并整理";
     $("#match-modal").showModal();
     if (!state.matchDirtyBound) {
       state.matchDirtyBound = true;
