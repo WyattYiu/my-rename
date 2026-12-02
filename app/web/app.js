@@ -780,6 +780,11 @@
     const ffv = (ff.version || "missing").replace(/^ffprobe\s+/, "");
     const miv = (mi.version || "missing").replace(/^MediaInfoLib\s*-\s*v?/, "");
     $("#engine-text").textContent = ready ? `ffprobe ${ffv} · MediaInfo ${miv}` : "探测引擎缺失";
+    // 页头与应用信息页展示后端版本号（/api/status 返回 app.__version__）。
+    const versionEl = $("#app-version");
+    if (versionEl && status.version) versionEl.textContent = `v${status.version}`;
+    const settingsVersion = $("#settings-version");
+    if (settingsVersion && status.version) settingsVersion.textContent = `my-rename v${status.version}`;
 
     const roots = status.roots || [];
     const stats = status.stats || {};
