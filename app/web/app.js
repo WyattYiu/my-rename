@@ -385,7 +385,6 @@
       fillSettings();
       restoreSettingsTab();
     }
-    if (name === "history") renderHistory().catch((error) => toast(error.message, true));
     if (name === "cd2") loadCd2().catch((error) => toast(error.message, true));
     if (name === "dashboard") {
       loadStatus().catch(() => {});
@@ -495,118 +494,6 @@
       }).join("");
     } finally {
       state.dashActiveLoading = false;
-    }
-  }
-
-  async function renderHistory() {
-    const box = $("#history-list");
-    if (!box) return;
-    box.innerHTML = `<div class="empty">加载中…</div>`;
-    try {
-      const batches = await api("/api/history?limit=30");
-      if (!batches.length) {
-        box.innerHTML = `<div class="empty">还没有实际整理记录</div>`;
-        return;
-      }
-      box.innerHTML = batches.map((batch) => {
-        const summary = batch.summary || {};
-        const undone = batch.status === "undone";
-        const partial = batch.status === "undo_partial";
-        const dry = !!batch.dry_run;
-        const undoable = !dry && !undone && (summary.renamed || 0) > 0;
-        return `<div class="history-item">
-          <div>
-            <div class="history-title"><strong>${esc(fmtDate(batch.created_at))}</strong>
-              <span class="badge">${dry ? "预览" : "整理"}</span>
-              <span class="badge ${undone ? "" : partial ? "warn" : "ok"}">${undone ? "已撤销" : partial ? "部分撤销" : "已完成"}</span>
-            </div>
-            <div class="history-meta">改名 ${summary.renamed || 0} · 冲突 ${summary.conflict || 0} · 失败 ${summary.error || 0}${batch.undone_at ? ` · 撤销于 ${esc(fmtDate(batch.undone_at))}` : ""}</div>
-          </div>
-          ${undoable ? `<button class="btn tiny ghost" data-history-undo="${esc(batch.id)}">撤销</button>` : ""}
-        </div>`;
-      }).join("");
-    } catch (error) {
-      box.innerHTML = `<div class="errtxt">${esc(error.message)}</div>`;
-    }
-  }
-
-  async function restoreUndoneToScan(data) {
-    const restored = (data.results || []).filter((row) => row.result === "restored");
-    if (!restored.length) return;
-    const sources = new Set(restored.map((row) => row.source));
-    const missing = new Set();
-    for (const source of sources) {
-      const item = itemAt(source);
-      if (!item) {
-        missing.add(source);
-        continue;
-      }
-      const group = groupsForRoot(item.rootPath).find((entry) =>
-        entry.group.some((member) => member.path === source)
-      );
-      if (group) {
-        for (const member of group.group) delete state.autoStates[dirname(member.path)];
-      }
-      item.organized = false;
-      item.autoStatus = "";
-      deleteOverride(source);
-      state.appliedPaths.delete(source);
-    }
-    if (missing.size) {
-      try {
-        const jobs = await api("/api/jobs?limit=30");
-        const latest = new Map();
-        for (const job of jobs) {
-          if (job.kind !== "scan") continue;
-          const meta = job.meta || {};
-          if (!meta.root || latest.has(meta.root)) continue;
-          latest.set(meta.root, job);
-        }
-        for (const job of latest.values()) {
-          let payload;
-          try { payload = await api(`/api/jobs/${job.id}/result`); } catch (_) { continue; }
-          const result = payload.result || {};
-          for (const item of result.items || []) {
-            if (!missing.has(item.path)) continue;
-            if (state.items.some((row) => row.path === item.path)) continue;
-            item.rootPath = (job.meta || {}).root || "";
-            item.mode = (job.meta || {}).mode || "inplace";
-            item.organized = false;
-            item.autoStatus = "";
-            state.items.push(item);
-            rebuildItemIndexes();
-            const group = groupsForRoot(item.rootPath).find((entry) =>
-              entry.group.some((member) => member.path === item.path)
-            );
-            if (group) {
-              for (const member of group.group) delete state.autoStates[dirname(member.path)];
-            }
-            missing.delete(item.path);
-          }
-        }
-      } catch (_) {}
-    }
-    renderItems();
-    updateSelection();
-  }
-
-  async function undoHistoryBatch(batchId) {
-    if (!(await confirmDialog("撤销这一批整理？\n文件会按记录移回原路径；本次创建的空目标目录会清理。", { title: "撤销整理", okText: "撤销", danger: true }))) return;
-    try {
-      const data = await api(`/api/history/${batchId}/undo`, { method: "POST" });
-      await restoreUndoneToScan(data);
-      const restored = Number((data.summary || {}).restored || 0);
-      const unrecoverable = Number((data.summary || {}).unrecoverable || 0);
-      if (unrecoverable > 0) {
-        // 曾覆盖目标文件的条目，旧文件已不存在，无法随撤销恢复。
-        toast(`已还原 ${restored} 项；其中 ${unrecoverable} 项曾覆盖目标文件，旧文件无法恢复`, true);
-      } else {
-        toast(`已撤销：还原 ${restored} 项`);
-      }
-      await loadStatus();
-      await renderHistory();
-    } catch (error) {
-      toast(error.message, true);
     }
   }
 
@@ -4331,11 +4218,6 @@
     });
     renderFieldLibrary();
     $("#btn-save-settings").addEventListener("click", saveSettings);
-    $("#btn-history-refresh").addEventListener("click", () => renderHistory().catch((error) => toast(error.message, true)));
-    $("#history-list").addEventListener("click", (event) => {
-      const button = event.target.closest("[data-history-undo]");
-      if (button) undoHistoryBatch(button.dataset.historyUndo);
-    });
     $("#btn-test-tmdb").addEventListener("click", testTmdb);
     $("#btn-clear-cache").addEventListener("click", async () => {
       if (!(await confirmDialog("清空媒体探测缓存和 TMDB 缓存？不会影响改名历史。", { title: "清空缓存", okText: "清空", danger: true }))) return;
@@ -4714,7 +4596,7 @@
     // 旧链接兼容：#probe 页已并入媒体库页
     let initial = (location.hash || "").replace("#", "");
     if (initial === "probe") initial = "scan";
-    if (["dashboard", "scan", "cd2", "history", "settings"].includes(initial)) {
+    if (["dashboard", "scan", "cd2", "settings"].includes(initial)) {
       showTab(initial, false);
     }
     if (!state.settings) fillSettings();
@@ -4726,7 +4608,7 @@
   window.addEventListener("hashchange", () => {
     let name = (location.hash || "").replace("#", "");
     if (name === "probe") name = "scan"; // 旧链接兼容：#probe 已并入媒体库页
-    if (["dashboard", "scan", "cd2", "history", "settings"].includes(name) && name !== state.tab) {
+    if (["dashboard", "scan", "cd2", "settings"].includes(name) && name !== state.tab) {
       showTab(name, false);
     }
   });
