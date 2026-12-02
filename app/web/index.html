@@ -448,12 +448,10 @@
           </select></label>
         </div>
         <div class="row-3">
-          <label class="field"><span>HDR</span><select id="match-hdr">
-            <option value="">自动</option><option>SDR</option><option>HDR10</option>
-            <option>HDR10+</option><option>HLG</option><option>DV P5</option>
-            <option>DV P8.HDR10</option><option>DV P8.HLG</option><option>DV P7.HDR10</option>
-            <option>DV</option><option>HDR Vivid</option>
-          </select></label>
+          <label class="field"><span>HDR</span>
+          <input type="hidden" id="match-hdr" value="">
+          <div class="chip-select" id="match-hdr-chips"></div>
+        </label>
           <label class="field"><span>色深</span><select id="match-bit-depth">
             <option value="">自动</option><option>8bit</option><option>10bit</option><option>12bit</option>
           </select></label>
@@ -462,7 +460,11 @@
             <option>30fps</option><option>50fps</option><option>60fps</option><option>120fps</option>
           </select></label>
         </div>
-        <label class="field"><span>音频</span><input id="match-audio" placeholder="自动；例如 DDP5.1 / AAC2.0 / TrueHD7.1.Atmos"></label>
+        <label class="field"><span>音频</span>
+          <input type="hidden" id="match-audio" value="">
+          <div class="chip-select" id="match-audio-chips"></div>
+          <input id="match-audio-custom" class="input chip-add-input" placeholder="自定义标签，回车添加（多选自动合并，如 DDP5.1, TrueHD7.1.Atmos）">
+        </label>
       </div>
       <div id="match-results" class="match-results"></div>
       <div id="match-selected" class="match-selected hidden"></div>

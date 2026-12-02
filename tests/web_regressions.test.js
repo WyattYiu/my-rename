@@ -378,3 +378,24 @@ test('numSetting: empty or invalid numeric settings fall back, explicit values k
   element('set-threshold').value = '0';
   assert.equal(app.numSetting('set-threshold', 0.6), 0);
 });
+
+test('multi-value chip fields: comma-joined value flows through readManualFieldEdits', () => {
+  const { app, element } = loadApp();
+  // 未混合：初始为空（自动），用户点选多个 HDR 值
+  app.state.matchMixed = new Set();
+  app.state.matchAuto = { hdr: 'HDR10' };
+  app.state.matchManualInitial = { hdr: '' };
+  element('match-hdr').value = 'DV P7.HDR10,HDR10+';
+  let edits = app.readManualFieldEdits();
+  assert.equal(edits.hdr, 'DV P7.HDR10,HDR10+');
+  // 选回自动值（单值）→ null = 重置为各文件自身探测值（既有语义）
+  element('match-hdr').value = 'HDR10';
+  edits = app.readManualFieldEdits();
+  assert.equal(edits.hdr, null);
+  // 混合字段：多选值也必须生效
+  app.state.matchMixed = new Set(['hdr']);
+  app.state.matchManualInitial = { hdr: '' };
+  element('match-hdr').value = 'DV P8.HLG,HDR Vivid';
+  edits = app.readManualFieldEdits();
+  assert.equal(edits.hdr, 'DV P8.HLG,HDR Vivid');
+});

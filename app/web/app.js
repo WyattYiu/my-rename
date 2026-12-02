@@ -2400,6 +2400,48 @@
     select.value = value;
   }
 
+  // HDR / 音频多选 chips：选中多个值逗号合并存进隐藏字段
+  // （如 DV P7.HDR10,HDR10+），命名/徽标按原字符串写入新文件名。
+  const HDR_PRESETS = ["SDR", "HDR10", "HDR10+", "HLG", "DV P5", "DV P8.HDR10", "DV P8.HLG", "DV P7.HDR10", "DV", "HDR Vivid"];
+
+  function chipFieldCandidates(id) {
+    const parts = String($("#" + id).value || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (id === "match-hdr") return [...new Set([...HDR_PRESETS, (state.matchAuto || {}).hdr || "", ...parts])].filter(Boolean);
+    // 音频：候选 = 各目标文件探测出的音频标签 + 当前值；自定义输入另加。
+    const targets = state.matchGroupPaths && state.matchGroupPaths.length ? state.matchGroupPaths : (state.matchPath ? [state.matchPath] : []);
+    const probed = [];
+    for (const path of targets) {
+      const row = itemAt(path) || {};
+      const audios = (row.media || {}).audios || [];
+      for (const au of audios) if (au && au.label) probed.push(au.label);
+    }
+    const auto = (state.matchAuto || {}).audio || "";
+    return [...new Set([...parts, ...probed, auto ? [auto] : []].flat())].filter(Boolean);
+  }
+
+  function renderChipField(id) {
+    const box = $("#" + id + "-chips");
+    const field = $("#" + id);
+    if (!box || !field) return;
+    const selected = String(field.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const all = chipFieldCandidates(id);
+    box.innerHTML = all.map((v) =>
+      `<button type="button" class="chip-toggle${selected.includes(v) ? " on" : ""}" data-chip="${esc(v)}" title="${selected.includes(v) ? "点击取消" : "点击选中"}">${esc(v)}</button>`
+    ).join("");
+    box.querySelectorAll("[data-chip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = btn.dataset.chip;
+        const cur = String(field.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const next = cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v];
+        field.value = next.join(",");
+        renderChipField(id);
+        field.classList.add("dirty");
+        state.matchDirty = true;
+        updateMatchDirtySummary();
+      });
+    });
+  }
+
   // 匹配弹窗「本次将覆盖哪些字段」实时摘要 + 混合字段提示。
   function updateMatchDirtySummary() {
     const box = $("#match-dirty-summary");
@@ -2475,8 +2517,9 @@
       const field = $("#" + id).closest(".field");
       const isMixed = mixed.has(key);
       const value = isMixed ? "" : ((manual && manual[key]) || auto[key] || "");
-      if (id === "match-audio") {
+      if (id === "match-hdr" || id === "match-audio") {
         $("#" + id).value = value;
+        renderChipField(id);
       } else if (value) {
         ensureSelectValue(id, value);
       } else {
@@ -4357,6 +4400,19 @@
     // 弹窗内任意输入标脏；打开/保存/清除时重置。
     $("#match-modal").addEventListener("input", () => { state.matchDirty = true; }, { passive: true });
     $("#match-modal").addEventListener("close", () => { state.matchDirty = false; });
+    // 音频自定义标签：回车追加为选中 chip
+    $("#match-audio-custom").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      const raw = $("#match-audio-custom").value.trim();
+      if (!raw) return;
+      const field = $("#match-audio");
+      const cur = String(field.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!cur.includes(raw)) field.value = [...cur, raw].join(",");
+      $("#match-audio-custom").value = "";
+      renderChipField("match-audio");
+      updateMatchDirtySummary();
+    });
   }
 
   async function restoreLastScan() {
