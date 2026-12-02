@@ -137,7 +137,7 @@ docker compose up -d --build
 services:
   my-rename:
     build: .
-    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.3.9}
+    image: ${MYRENAME_IMAGE:-wyattyiu/my-rename:1.4.0}
     container_name: my-rename
     restart: unless-stopped
     network_mode: host
@@ -174,7 +174,7 @@ docker compose -f docker-compose.hub.yml up -d
 镜像：
 
 ```text
-wyattyiu/my-rename:1.3.9
+wyattyiu/my-rename:1.4.0
 wyattyiu/my-rename:latest
 ```
 
