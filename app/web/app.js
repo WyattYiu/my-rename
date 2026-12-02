@@ -846,12 +846,6 @@
         selectVisibleGroups(selectButton.dataset.rootSelect);
         return;
       }
-      const exportButton = event.target.closest("[data-root-export]");
-      if (exportButton) {
-        const rootPath = exportButton.dataset.rootExport;
-        downloadFailureReport(state.items.filter((item) => item.rootPath === rootPath));
-        return;
-      }
       const startButton = event.target.closest("[data-root-start]");
       if (startButton) {
         startRootScan(startButton.dataset.root, startButton.dataset.rootStart === "auto").catch((error) => toast(error.message, true));
@@ -1149,12 +1143,15 @@
   function renderScanTasks() {
     const box = $("#scan-tasks");
     if (!box) return;
-    if (!state.scanTasks.length) {
+    // 只显示进行中/出错的任务：完成、已中断的记录不再挂在列表里，
+    // 结果直接看媒体库卡片即可。
+    const tasks = state.scanTasks.filter((task) => !["done", "cancelled"].includes(task.status));
+    if (!tasks.length) {
       box.classList.add("hidden");
       return;
     }
     box.classList.remove("hidden");
-    box.innerHTML = state.scanTasks.map((task) => {
+    box.innerHTML = tasks.map((task) => {
       const pct = task.total > 0 ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
       const status = jobStatusLabel(task.status);
       const logsOpen = state.scanLogsOpen.has(task.path);
@@ -1984,7 +1981,6 @@
               <option value="name" ${sort === "name" ? "selected" : ""}>名称</option>
             </select>
             <button class="btn tiny ghost" data-root-select="${esc(rootPath)}">全选本页</button>
-            <button class="btn tiny ghost" data-root-export="${esc(rootPath)}">导出失败 TXT</button>
           </div>
         </div>
         <div class="table-wrap">
