@@ -2083,7 +2083,6 @@
           ${tagHtml}
           <span class="season-actions">
             <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}"${items.every(itemOrganized) ? " disabled" : ""}>匹配本版本</button>
-            <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">信息</button>
           </span>
         </td>
       </tr>`;
@@ -2108,14 +2107,17 @@
     const type = categoryLabel(groupCategory(group));
     const missingRows = group
       .map((item) => ({ item, missing: requiredMissing(item) }))
-      .filter((row) => row.missing.length);
+      .filter((row) => row.missing.length && row.item.error_kind !== "permanent");
+    // 永久探测错误的文件不计入「补探缺字段」（重探无意义），但数量仍
+    // 在 tooltip 里提示，引导用户到文件行单独处理。
+    const permanentCount = group.filter((item) => item.error_kind === "permanent" && requiredMissing(item).length).length;
     const missingFields = Array.from(new Set(missingRows.flatMap((row) => row.missing)));
     // 徽标只写字段名会让用户去检查代表集（信息完整）后困惑：
     // 明确列出组内是哪几个文件缺什么字段。
     const missingDetail = missingRows.length
       ? `${missingFields.join("、")} —— 组内 ${missingRows.length} 个文件缺失：\n${
           missingRows.slice(0, 3).map((row) => `${basename(row.item.path)}：${row.missing.join("、")}`).join("\n")
-        }${missingRows.length > 3 ? `\n… 等共 ${missingRows.length} 个文件` : ""}`
+        }${missingRows.length > 3 ? `\n… 等共 ${missingRows.length} 个文件` : ""}${permanentCount ? `\n另有 ${permanentCount} 个永久探测错误文件（重探无意义，请在文件行单独处理）` : ""}`
       : "";
     const poster = match && match.poster_url
       ? `<img class="tmdb-poster group-poster" loading="lazy" decoding="async" src="${esc(posterSrc(match.poster_url, "w92"))}" onerror="this.onerror=null;this.src='${esc(match.poster_url)}'" alt="">`
@@ -2225,7 +2227,6 @@
               ${(versionsBySeason.get(season) || 1) > 1 ? `<span class="badge web">${versionsBySeason.get(season)} 版本</span>` : ""}
               ${groupProbing ? "" : `<span class="season-actions">
                 <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}"${seasonItems.every(itemOrganized) ? " disabled" : ""}>匹配本季</button>
-                <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}">信息</button>
               </span>`}
             </td>
           </tr>`;
@@ -2251,8 +2252,11 @@
             ${(function () {
               if (groupProbing) return `<button class="btn tiny ghost" data-group-action="media">信息</button>`;
               const buttons = [];
-              if (missingRows.length) buttons.push(`<button class="btn tiny ghost" data-group-action="reprobe-missing" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : `补探缺字段（${missingRows.length}）`}</button>`);
-              if (group.some((item) => retryableProbeError(item))) buttons.push(`<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重试可恢复错误"}</button>`);
+              // 「重试可恢复错误」并入「补探缺字段」：探测失败（可重试）的
+              // 文件必然缺字段，单独按钮是冗余；永久错误文件跳过批量重探
+              // （用文件行上的「重探」单独处理）。
+              const reprobeable = missingRows.filter((row) => row.item.error_kind !== "permanent");
+              if (reprobeable.length) buttons.push(`<button class="btn tiny ghost" data-group-action="reprobe-missing" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : `补探缺字段（${reprobeable.length}）`}</button>`);
               buttons.push(`<button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>`);
               buttons.push(`<button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>`);
               buttons.push(`<button class="btn tiny ghost" data-group-action="media">信息</button>`);
