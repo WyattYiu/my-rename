@@ -1202,6 +1202,15 @@
         const path = checkbox.closest("tr").dataset.path;
         if (checkbox.checked) state.selected.add(path); else state.selected.delete(path);
         updateSelection();
+        // 勾选恰好补齐整组时同步组头勾选态，不必等下一次全量渲染。
+        const tbody = checkbox.closest("tbody");
+        const head = tbody && tbody.querySelector(".media-group-head[data-group-id]");
+        if (head) {
+          const group = state.groups.get(head.dataset.groupId) || [];
+          const candidates = group.filter((item) => !itemOrganized(item));
+          const box = head.querySelector("[data-group-select]");
+          if (box) box.checked = candidates.length > 0 && candidates.every((item) => state.selected.has(item.path));
+        }
       }
     });
   }

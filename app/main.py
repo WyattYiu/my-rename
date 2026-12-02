@@ -38,7 +38,8 @@ from .renamer import (
     PlanError, PlanStore, apply_plan, build_plan, build_plan_cd2,
     recover_interrupted_batches, undo_batch,
 )
-from .scanner import group_key_for_path, scan_cd2, scan_root
+from .jobs import JobCancelled
+from .scanner import _wait_if_paused, group_key_for_path, scan_cd2, scan_root
 from .template_preview import preview_templates
 from .tmdb import TMDBClient, TMDBError
 
@@ -263,17 +264,29 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        queued_scans = [
+        recovery = await asyncio.to_thread(recover_interrupted_batches, db, settings)
+        if recovery["batches"]:
+            log.info("interrupted batch recovery: %s", recovery)
+        # 先把上次中断的 running 标为 error，再抓取待恢复的 queued 快照，
+        # 否则历史遗留的 queued 行会与快照重复恢复、产生幽灵排队行。
+        db.mark_stale_jobs()
+        queued_requests = [
             (job.get("meta") or {}).get("request")
             for job in db.list_jobs(100)
             if job.get("kind") == "scan" and job.get("status") == "queued"
             and (job.get("meta") or {}).get("waiting")
             and (job.get("meta") or {}).get("request")
         ]
-        recovery = await asyncio.to_thread(recover_interrupted_batches, db, settings)
-        if recovery["batches"]:
-            log.info("interrupted batch recovery: %s", recovery)
-        db.mark_stale_jobs()
+        # 同一媒体库只恢复最新一条快照，避免历史残留行重复启动扫描。
+        queued_scans = []
+        seen_roots: set[str] = set()
+        for request in reversed(queued_requests):
+            root = str(request.get("root") or "")
+            if root in seen_roots:
+                continue
+            seen_roots.add(root)
+            queued_scans.append(request)
+        queued_scans.reverse()
         db.delete_old_data(90)
         db.delete_expired_cache()
         log.info(
@@ -861,7 +874,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 """partial=True: 手动队列只提交了组内部分文件——只更新这些
                 文件的状态，不覆写整组（整组的判定留给 on_group_done）。"""
                 job = job_holder.get("job")
-                if job is not None:
+                if job is not None and job.status in ("queued", "running"):
                     job.scan_stage = "organizing"
                 with stats_lock:
                     if not partial:
@@ -928,8 +941,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     return
                 def on_apply_progress(done, total_ops, current):
                     job = job_holder.get("job")
-                    if job is not None and current:
-                        job.current_file = current
+                    # 批次内暂停/取消：apply_plan 在每个文件操作前回调本函数，
+                    # 在此等待暂停信号、抛出取消异常，批次中断由操作日志
+                    # （崩溃恢复机制）在重启时对账。
+                    _wait_if_paused(
+                        job.pause_event if job is not None else None,
+                        cancel_event,
+                    )
+                    if job is not None and job.status in ("queued", "running"):
+                        if current:
+                            job.current_file = current
                     with stats_lock:
                         auto_states[group_key] = {
                             "status": "organizing",
@@ -946,6 +967,20 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         dry_run=False, confirm=True, settings=snapshot,
                         progress=on_apply_progress,
                     )
+                except JobCancelled:
+                    # 取消：已完成的操作保留（重启时由崩溃恢复对账），
+                    # 未执行的回到可重试状态，组不再卡 organizing/error。
+                    with stats_lock:
+                        for request in requests:
+                            if item_states.get(request["path"]) in ("organizing", "queued"):
+                                item_states[request["path"]] = "recognized"
+                        prior = auto_states.get(group_key) or {}
+                        auto_states[group_key] = {
+                            "status": "recognized",
+                            "total": prior.get("total") or total,
+                        }
+                    log.warning("auto group apply cancelled: %s", group_key)
+                    return
                 except Exception:
                     with stats_lock:
                         auto_stats["failed"] += 1
