@@ -2290,9 +2290,10 @@
       if (total) autoProgress = ` ${done}/${total}`;
     }
     const autoCurrent = autoState && autoState.current ? autoState.current : "";
-    // 所属媒体库的扫描任务暂停时，探测中/整理中文案追加提示。
+    // 所属媒体库的扫描任务暂停时，探测中/整理中/排队中文案追加提示：
+    // 队列 worker 与扫描共用暂停信号，暂停时 queued 组不会开始整理。
     const rootTask = state.scanTasks.find((task) => task.path === rootPath);
-    const pausedHint = rootTask && rootTask.paused && (autoStatus === "probing" || autoStatus === "organizing") ? "（已暂停）" : "";
+    const pausedHint = rootTask && rootTask.paused && (autoStatus === "probing" || autoStatus === "organizing" || autoStatus === "queued") ? "（已暂停）" : "";
     const organized = groupOrganized(group);
 
     // Group seasons once: the header badge and the expanded body must agree.
