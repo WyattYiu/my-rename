@@ -747,6 +747,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             # An interrupted run is restarted from scratch: do not retain its
             # probe cache either, so the new pass cannot reuse old results.
             db.delete_probe_cache_prefix(root_path)
+        # 原始请求先落快照：后面可能原地修改 payload（fast 强制全量探测），
+        # meta.request 必须保留用户原始语义，供重启恢复时还原。
+        original_request = payload.model_dump()
         native = bool(settings.data.get("cd2_native", True)) or not os.path.isdir(root_path)
         if payload.auto_organize and payload.fast:
             # 快速模式不做扫描探测，整理闸门/计划会在 build_plan 里对每个
@@ -858,9 +861,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             group_overrides: dict[str, dict] = {}
             group_items_store: dict[str, list] = {}
             done_groups: set[str] = set()
-            # 正在执行整理计划的组：on_group_done 看到占用时不并发执行，
-            # 改为把整组排回队列由 worker 续处理。
-            in_flight_groups: set[str] = set()
+            # 正在执行整理计划的组（引用计数）：on_group_done 看到占用时
+            # 在同一把锁内完成「检查 + 排回队列」，消灭检查与登记之间的窗口。
+            in_flight_groups: dict[str, int] = {}
 
             def group_requests(group_items, override=None):
                 # All files participate (even unmatched ones): a group only
@@ -892,12 +895,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 # 登记执行中：on_group_done（扫描线程）据此避开并发整理。
                 # group_lock 是 RLock，同线程重入安全。
                 with group_lock:
-                    in_flight_groups.add(group_key)
+                    in_flight_groups[group_key] = in_flight_groups.get(group_key, 0) + 1
                 try:
                     return _process_requests_inner(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, partial=partial)
                 finally:
                     with group_lock:
-                        in_flight_groups.discard(group_key)
+                        in_flight_groups[group_key] = in_flight_groups.get(group_key, 0) - 1
+                        if in_flight_groups.get(group_key, 0) <= 0:
+                            in_flight_groups.pop(group_key, None)
 
             def _process_requests_inner(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
                 job = job_holder.get("job")
@@ -925,13 +930,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     # queued。归组为 error，worker 继续消费后续条目。
                     with stats_lock:
                         auto_stats["failed"] += 1
-                        auto_states[group_key] = {"status": "error", "total": total}
+                        # partial（done 组的迟到文件）不覆写组级状态：
+                        # 绝不把已 done 的组翻回 error。
+                        if not partial:
+                            auto_states[group_key] = {"status": "error", "total": total}
                         for request in requests:
                             item_states[request["path"]] = "error"
                     log.exception("auto group plan failed: %s", group_key)
                     job = job_holder.get("job")
                     if job is not None:
-                        job.alert = f"整理计划生成失败（{posixpath.basename(group_key) or group_key}）：{exc}；可稍后重试"
+                        job.alert = f"整理计划生成失败（{posixpath.basename(group_key) or group_key}）：{exc}；请稍后重新整理该组"
                     return
                 summary = plan_data.get("summary", {})
                 if int(summary.get("files", 0)) < total:
@@ -948,7 +956,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 item_states[request["path"]] = "done"
                             return
                         auto_stats["skipped"] += 1
-                        auto_states[group_key] = {"status": "incomplete", "total": total}
+                        # partial（done 组的迟到文件）不覆写组级状态。
+                        if not partial:
+                            auto_states[group_key] = {"status": "incomplete", "total": total}
                         # P1#6: 标记出具体是哪些文件缺字段/无法定位，
                         # 让 UI 能在待处理页签里逐文件引导补全/重探。
                         warnings = plan_data.get("warnings") or []
@@ -967,7 +977,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         if int(summary.get("conflict", 0)) > 0:
                             # 专属状态：目标重名冲突不是系统故障，用户可在
                             # 预览弹窗里选择覆盖/保留策略后重新执行。
-                            auto_states[group_key] = {"status": "conflict", "total": total}
+                            # partial（done 组的迟到文件）不覆写组级状态。
+                            if not partial:
+                                auto_states[group_key] = {"status": "conflict", "total": total}
                             for request in requests:
                                 item_states[request["path"]] = "conflict"
                         elif int(summary.get("same", 0)) >= total:
@@ -1026,7 +1038,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 except Exception:
                     with stats_lock:
                         auto_stats["failed"] += 1
-                        auto_states[group_key] = {"status": "error", "total": total}
+                        # partial（done 组的迟到文件）不覆写组级状态。
+                        if not partial:
+                            auto_states[group_key] = {"status": "error", "total": total}
                         for request in requests:
                             item_states[request["path"]] = "error"
                     log.exception("auto group apply failed")
@@ -1179,22 +1193,30 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
             def on_group_done(group_items):
                 group_key = group_key_for_path(group_items[0].path)
+                # 检查占用与排回队列必须在同一把 group_lock 内原子完成：
+                # 否则检查后、登记前 worker 抢先开始整理，双 apply 竞态回归。
                 with group_lock:
                     done_groups.add(group_key)
                     group_items_store[group_key] = group_items
                     override_map = dict(group_overrides.pop(group_key, None) or {})
-                    # 组正在被 worker 整理：不并发 process_requests（会双写
-                    # apply、状态互相覆盖），改为把整组作为迟到条目排回队列，
-                    # worker 完成当前批次后按 done 分支续处理。
-                    worker_busy = group_key in in_flight_groups
-                if worker_busy:
-                    with queue_lock:
-                        if len(manual_queue) < 50:
-                            manual_queue.append({
-                                "key": group_key,
-                                "items": [i.to_dict() if hasattr(i, "to_dict") else i for i in group_items],
-                                "defer": False,
-                            })
+                    worker_busy = in_flight_groups.get(group_key, 0) > 0
+                    if worker_busy:
+                        # 组正在被 worker 整理：不并发 process_requests（会双写
+                        # apply、状态互相覆盖），把整组排回队列，worker 完成
+                        # 当前批次后按 done 分支续处理。队列满时退化为直接
+                        # 整理（与旧行为一致），绝不静默丢弃整组闸门。
+                        queued = False
+                        with queue_lock:
+                            if len(manual_queue) < 50:
+                                manual_queue.append({
+                                    "key": group_key,
+                                    "items": [i.to_dict() if hasattr(i, "to_dict") else i for i in group_items],
+                                    "defer": False,
+                                })
+                                queued = True
+                    else:
+                        queued = False
+                if worker_busy and queued:
                     return
                 # 合并尚未被 worker 取走的同目录 defer 条目（多版本时可能有多批）。
                 with queue_lock:
@@ -1349,7 +1371,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "root": root_path, "root_name": _root.get("name") or root_path,
             "mode": "organize" if payload.mode == "organize" else "inplace",
             "auto": payload.auto_organize, "target_root": payload.target_root,
-            "request": payload.model_dump(),
+            "request": original_request,
             "waiting": job.id in jobs.waiting,
         }
         job.partial = partial
@@ -1538,12 +1560,33 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 scan_root_path = str(meta.get("root") or "")
                 if not scan_root_path:
                     continue
-                hits = [src for src in renamed_sources if src.startswith(scan_root_path)]
+                root_norm = scan_root_path.rstrip("/") or "/"
+                hits = [
+                    src for src in renamed_sources
+                    if src == root_norm or src.startswith(root_norm + "/")
+                ]
                 if not hits:
                     continue
                 for src in hits:
                     live.processed_paths.add(src)
                     live.item_states[src] = "done"
+                # 组级状态收敛：组内文件全部已整理时，把 conflict/review/
+                # incomplete/probe_error/error 翻成 done——否则组徽标永久
+                # 卡在旧状态（group_fired 已置位，收尾 sweep 不会再触发）。
+                group_keys = {group_key_for_path(src) for src in hits}
+                for gkey in group_keys:
+                    prior = live.auto_states.get(gkey) or {}
+                    if prior.get("status") not in (
+                        "conflict", "review", "incomplete", "probe_error", "error",
+                    ):
+                        continue
+                    total = int(prior.get("total") or 0)
+                    done_count = sum(
+                        1 for p, st in list(live.item_states.items())
+                        if group_key_for_path(p) == gkey and st == "done"
+                    )
+                    if total and done_count >= total:
+                        live.auto_states[gkey] = {"status": "done", "total": total}
         return {"ok": True, "result": result}
 
     @app.get("/api/apply-progress/{progress_id}")

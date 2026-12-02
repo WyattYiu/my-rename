@@ -643,6 +643,9 @@ def scan_cd2(
     # 都会重触发一次组回调（批次拆碎、版本标签丢失、done 组被翻回错误态）。
     open_dirs: dict[str, int] = {}
     group_totals: dict[str, int] = {}
+    # 尚未触发组完成的组键：_fire_ready_groups 只扫描这个集合。
+    # 必须在 discover 线程启动前绑定（线程会立即写入）。
+    not_fired: set = set()
 
     def discover():
         stack = [base]
@@ -703,6 +706,8 @@ def scan_cd2(
                     if _skip_file(entry["name"], int(entry.get("size") or 0), live_settings or settings):
                         continue
                     gkey = _group_dir(entry["path"])
+                    if gkey not in group_totals:
+                        not_fired.add(gkey)
                     group_totals[gkey] = group_totals.get(gkey, 0) + 1
                     file_queue.put(FileEntry(
                         path=entry["path"], name=entry["name"],
@@ -744,10 +749,12 @@ def scan_cd2(
         """触发所有已满足「文件齐 + 目录闭合」的组。跨季组必须等其全部
         子目录枚举完毕（open_dirs 归零），否则根文件先齐时会提前触发，
         之后每消费一个 Season 文件都重触发一次：批次拆碎、版本标签丢失、
-        已 done 的组被翻回错误态。"""
-        if on_group_done is None:
+        已 done 的组被翻回错误态。只遍历未触发的组（not_fired），
+        避免每消费一个文件全量扫描 group_totals 的 O(N×G) 开销。"""
+        if on_group_done is None or not not_fired:
             return
-        for key, expected in list(group_totals.items()):
+        for key in list(not_fired):
+            expected = group_totals.get(key, 0)
             done_count = group_done.get(key, 0)
             if (not expected or done_count < expected
                     or group_fired.get(key) == done_count
@@ -756,6 +763,7 @@ def scan_cd2(
             group = groups.get(key) or []
             if not group:
                 continue
+            not_fired.discard(key)
             group_fired[key] = done_count
             try:
                 on_group_done(group)
@@ -959,7 +967,10 @@ def scan_cd2(
             and discovery["error"] is None
             and not discovery["truncated"]
         )
-        if complete:
+        # complete=False（截断/发现异常）时同样兜底触发已发现的组：
+        # 组会经闸门进入 review/incomplete 等「待处理」终态，而不是永久
+        # 卡在「扫描识别中」。cancelled 时任务终止，不触发。
+        if not cancelled:
             for group_key in group_order:
                 group = groups[group_key]
                 for group_index, item in enumerate(group, 1):

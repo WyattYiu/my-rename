@@ -1099,10 +1099,9 @@
       }
       const seasonToggle = event.target.closest("[data-season-toggle]");
       if (seasonToggle) {
-        const seasonRow = seasonToggle.closest("tr");
-        const rootPath = seasonRow ? (seasonRow.closest("[data-root-results]")?.dataset.rootResults || "") : "";
-        state.expandAllByRoot.delete(rootPath);
         const id = seasonToggle.dataset.seasonToggle;
+        // 季/版本开关只影响本季，不清除「全部展开」模式——否则批量
+        // 浏览时点一季就把其他所有已展开的组全部收回。
         if (state.expandedSeasons.has(id)) state.expandedSeasons.delete(id);
         else state.expandedSeasons.add(id);
         renderItems();
@@ -2193,9 +2192,9 @@
         rv.bit_depth ? `${rv.bit_depth}bit` : "",
         fpsTag(rv.fps_text || rv.fps) || (rr.fps_hint ? `${rr.fps_hint}fps` : ""),
       ].filter(Boolean);
-      html += `<tr class="season-head version-head" data-season-id="${versionId}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
+      html += `<tr class="season-head version-head" data-season-id="${esc(versionId)}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
         <td colspan="8">
-          <button class="season-toggle" data-season-toggle="${versionId}">${vCollapsed ? "▸" : "▾"} 版本 ${index}</button>
+          <button class="season-toggle" data-season-toggle="${esc(versionId)}">${vCollapsed ? "▸" : "▾"} 版本 ${index}</button>
           <input type="checkbox" data-season-select aria-label="选择版本 ${index}" class="season-check"${items.every(itemOrganized) ? " disabled" : ""}>
           <span class="badge group-file-count">${items.length} 个文件</span>
           ${tags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}
@@ -2333,9 +2332,9 @@
           const rootExpand = state.expandAllByRoot.get(rootPath) || "";
           const seasonCollapsed = !state.expandedSeasons.has(seasonId);
           const label = season >= 0 ? `Season ${season}` : "未分季";
-          fileRows += `<tr class="season-head" data-season-id="${seasonId}" data-group-id="${id}" data-season="${season}">
+          fileRows += `<tr class="season-head" data-season-id="${esc(seasonId)}" data-group-id="${id}" data-season="${season}">
             <td colspan="8">
-              <button class="season-toggle" data-season-toggle="${seasonId}">${seasonCollapsed ? "▸" : "▾"} ${esc(label)}</button>
+              <button class="season-toggle" data-season-toggle="${esc(seasonId)}">${seasonCollapsed ? "▸" : "▾"} ${esc(label)}</button>
               <input type="checkbox" data-season-select aria-label="选择 ${esc(label)}" class="season-check"${seasonItems.every(itemOrganized) ? " disabled" : ""}>
               <span class="badge group-file-count">${seasonItems.length} 个文件</span>
               ${(versionsBySeason.get(season) || 1) > 1 ? `<span class="badge web">${versionsBySeason.get(season)} 版本</span>` : ""}
@@ -2387,7 +2386,7 @@
       <td class="col-check"><input type="checkbox" data-select aria-label="选择文件 ${esc(item.name)}" ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
       <td colspan="6">
         <div class="file-lines">
-          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}${item.error ? `<span class="badge err" title="${esc(item.error)}">探测失败</span>` : ""}</div>
+          <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}${(() => { const miss = requiredMissing(item); return miss.length ? `<span class="badge warn" title="${esc(miss.join("、"))}">缺 ${esc(miss.join("/"))}</span>` : ""; })()}${item.error ? `<span class="badge err" title="${esc(item.error)}">探测失败</span>` : ""}</div>
           ${item.error ? `<div class="file-error-line" title="${esc(item.error)}">探测失败：${esc(item.error.length > 160 ? item.error.slice(0, 160) + "…" : item.error)}</div>` : ""}
           <div class="file-name-line new ${same ? "same" : ""}"><span class="fl-label">新文件名：</span>${newName ? `<span class="copyable" data-copy="${esc(newName)}" data-copy-label="新文件名" title="点击复制新文件名">${esc(newName)}</span>` : `<span class="muted">需要 TMDB 匹配</span>`}</div>
           <div class="file-target-line"><span class="fl-label">新目录：</span>${newDir ? `<span class="copyable" data-copy="${esc(newDir)}" data-copy-label="新目录" title="点击复制新目录">${esc(newDir)}</span>` : `<span class="muted">待定</span>`}</div>
