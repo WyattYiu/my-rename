@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
   <div class="bg-glow"></div>
   <header class="topbar">
-    <div class="brand" data-goto="dashboard">
+    <button type="button" class="brand" data-goto="dashboard" aria-label="返回概览">
       <div class="logo">
         <svg viewBox="0 0 32 32" aria-hidden="true">
           <path d="M6 7.5A3.5 3.5 0 0 1 9.5 4h9.2a3 3 0 0 1 2.2.9l6.2 6.2a3 3 0 0 1 .9 2.2v10.2a3.5 3.5 0 0 1-3.5 3.5h-15A3.5 3.5 0 0 1 6 23.5z" fill="none" stroke="currentColor" stroke-width="1.8"/>
@@ -22,9 +23,9 @@
         <div class="brand-name">my-rename</div>
         <div class="brand-sub">CD2 · TMDB · ffprobe</div>
       </div>
-    </div>
-    <nav class="nav">
-      <button class="nav-item active" data-goto="dashboard">概览</button>
+    </button>
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item active" data-goto="dashboard" aria-current="page">概览</button>
       <button class="nav-item" data-goto="scan">媒体库</button>
       <button class="nav-item" data-goto="cd2">CD2 助手</button>
       <button class="nav-item" data-goto="history">历史</button>
@@ -36,10 +37,20 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <!-- ============================ dashboard ============================ -->
-    <section class="page active" id="page-dashboard">
-      <div class="hero">
+    <section class="page active" id="page-dashboard" aria-label="概览">
+      <div class="card setup-card" id="setup-card">
+        <div class="card-head"><div><h3>首次使用：五步完成准备</h3><p>按顺序配置；先用“仅扫描”检查结果，确认无误后再自动整理。</p></div></div>
+        <ol class="setup-list">
+          <li data-setup-step="tmdb"><span class="setup-index">1</span><div><strong>连接 TMDB</strong><small data-setup-state>填写 Token 并测试连接</small></div><button class="btn tiny ghost" data-goto="settings">配置</button></li>
+          <li data-setup-step="cd2"><span class="setup-index">2</span><div><strong>检查 CD2</strong><small data-setup-state>确认已有 CD2 地址可达</small></div><button class="btn tiny ghost" data-goto="cd2">检查</button></li>
+          <li data-setup-step="roots"><span class="setup-index">3</span><div><strong>添加媒体库</strong><small data-setup-state>选择需要整理的目录</small></div><button class="btn tiny ghost" data-goto="scan">选择</button></li>
+          <li data-setup-step="target"><span class="setup-index">4</span><div><strong>确认整理目标</strong><small data-setup-state>目录整理需逐库选择目标；原地模式不移动文件</small></div><button class="btn tiny ghost" data-goto="scan">设置</button></li>
+          <li data-setup-step="sample"><span class="setup-index">5</span><div><strong>样例扫描</strong><small data-setup-state>先仅扫描一个媒体库，检查匹配和最终名称</small></div><button class="btn tiny ghost" data-goto="scan">仅扫描</button></li>
+        </ol>
+      </div>
+      <div class="hero" id="dashboard-hero">
         <div class="hero-copy">
           <div class="eyebrow">CLOUD MEDIA · AUTO ORGANIZE</div>
           <h1>云盘影片，<span>自动整理</span></h1>
@@ -75,15 +86,15 @@
         </div>
       </div>
 
-      <div class="stat-grid" id="dash-stats"></div>
-
       <div class="card dashboard-active-card hidden" id="dash-active-card">
         <div class="card-head">
-          <div><h3>正在进行的扫描整理</h3><p>所有媒体库的实时进度</p></div>
+          <div><h3>正在进行的扫描整理</h3><p>排队位置、处理阶段和预计剩余时间</p></div>
           <span class="badge" id="dash-active-count">0</span>
         </div>
         <div id="dash-active-list" class="dash-active-list"></div>
       </div>
+
+      <div class="stat-grid" id="dash-stats"></div>
 
     </section>
 
@@ -138,6 +149,7 @@
           <div class="inline-actions">
             <button class="btn tiny primary" id="btn-scan-all">全部整理</button>
             <button class="btn tiny ghost" id="btn-scan-all-only">全部仅扫描</button>
+            <button class="btn tiny ghost" id="btn-pause-all">全部暂停</button>
             <button class="btn tiny ghost" id="btn-cancel-all">全部中断</button>
             <button class="btn tiny ghost" id="btn-scan-pick">选择目录</button>
             <button class="btn tiny primary" id="btn-plan" disabled>整理选中</button>
@@ -184,11 +196,11 @@
         </div>
       </div>
 
-      <div class="settings-tabs" id="settings-tabs">
-        <button class="settings-tab active" data-settings-tab="tmdb">TMDB</button>
-        <button class="settings-tab" data-settings-tab="probe">探测与音频</button>
-        <button class="settings-tab" data-settings-tab="scan">扫描与限速</button>
-        <button class="settings-tab" data-settings-tab="template">命名模板</button>
+      <div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="设置分类">
+        <button class="settings-tab active" data-settings-tab="tmdb" role="tab" aria-selected="true" aria-controls="settings-pane-tmdb" id="settings-tab-tmdb">TMDB</button>
+        <button class="settings-tab" data-settings-tab="probe" role="tab" aria-selected="false" aria-controls="settings-pane-probe" id="settings-tab-probe">探测与音频</button>
+        <button class="settings-tab" data-settings-tab="scan" role="tab" aria-selected="false" aria-controls="settings-pane-scan" id="settings-tab-scan">扫描与限速</button>
+        <button class="settings-tab" data-settings-tab="template" role="tab" aria-selected="false" aria-controls="settings-pane-template" id="settings-tab-template">命名模板</button>
       </div>
 
       <div class="settings-pane" data-settings-pane="tmdb">
@@ -285,7 +297,7 @@
         <div class="card">
           <div class="card-head"><div><h3>扫描与限速</h3><p>并行度和网盘限速保护，防止触发 115 风控。</p></div></div>
           <div class="row-2">
-            <label class="field" title="同时扫描的媒体库数量；总探测进程数约等于两者乘积">
+            <label class="field" title="同时扫描的媒体库数量；超出上限的任务自动排队">
               <span>同时扫描的媒体库数</span><input type="number" id="set-max-scans" min="1" max="10">
             </label>
             <label class="field" title="同时探测的文件数；TMDB 匹配与整理保持串行">
@@ -303,7 +315,7 @@
               <span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5">
             </label>
           </div>
-          <p class="hint">总探测进程数 ≈「同时扫描的媒体库数 × 每库同时探测文件数」。TMDB 匹配与整理按顺序串行执行；网盘限速间隔按并发数均分提交。</p>
+          <p class="hint">超出并行上限的媒体库自动排队，支持全部暂停/继续。所有任务共享全局探测上限（默认 8，可用 MYRENAME_GLOBAL_PROBE_LIMIT 调整）；TMDB 匹配与整理按顺序串行执行。</p>
         </div>
       </div>
 
@@ -406,28 +418,28 @@
     <form method="dialog" class="modal-close-form"><button class="icon-btn" aria-label="关闭">×</button></form>
     <div class="modal-head">
       <div>
-        <div class="eyebrow">TMDB MATCH <span id="match-scope" class="badge">单文件</span></div>
+        <div class="eyebrow"><span id="match-eyebrow">TMDB MATCH</span> <span id="match-scope" class="badge">单文件</span></div>
         <h2 id="match-title">匹配 TMDB</h2>
       </div>
     </div>
     <div class="modal-body">
-      <div class="match-search">
+      <div class="match-search" id="match-id-search">
         <input class="input short" id="match-tmdb-id" type="number" min="1" placeholder="TMDB ID">
         <button class="btn tiny ghost" id="btn-match-id">按 TMDB ID 匹配</button>
       </div>
-      <div class="match-search">
+      <div class="match-search" id="match-query-search">
         <input class="input" id="match-query" placeholder="片名 / 原名">
         <select id="match-type" class="input short"><option value="movie">电影</option><option value="tv">电视剧</option></select>
         <input class="input short" id="match-year" type="number" placeholder="年份">
         <button class="btn primary" id="btn-match-search">搜索</button>
       </div>
-      <div class="row-3">
+      <div class="row-3" id="match-identity-fields">
         <label class="field"><span>季</span><input type="number" id="match-season" min="0"></label>
         <label class="field"><span>集</span><input type="number" id="match-episode" min="0"></label>
         <label class="field"><span>标题覆盖</span><input id="match-title-override" placeholder="留空用 TMDB 标题"></label>
       </div>
       <div class="manual-fields" id="match-manual-fields">
-        <div class="manual-title">手动补全必要字段 <span>留空使用自动识别</span></div>
+        <div class="manual-title"><strong id="match-manual-title">手动补全必要字段</strong> <span id="match-manual-hint">留空使用自动识别</span></div>
         <div class="row-3">
           <label class="field"><span>片源</span><select id="match-source">
             <option value="">自动</option><option>BluRay Remux</option><option>BluRay</option>
@@ -534,7 +546,7 @@
     <div class="modal-foot"><span class="muted confirm-hint">Esc 取消 · Enter 确认</span><div class="foot-actions"><button class="btn ghost" id="btn-confirm-cancel">取消</button><button class="btn primary" id="btn-confirm-ok">确定</button></div></div>
   </dialog>
 
-  <div id="toast-wrap" class="toast-wrap"></div>
+  <div id="toast-wrap" class="toast-wrap" role="status" aria-live="polite" aria-atomic="false"></div>
   <script src="/assets/app.js"></script>
 </body>
 </html>

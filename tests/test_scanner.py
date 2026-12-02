@@ -81,3 +81,63 @@ def test_scan_cd2_uses_probe_pool(monkeypatch, tmp_path: Path):
     assert len(groups) == 1 and len(groups[0]) == 8
     assert 2 <= probe.peak <= 4
     assert result["stats"]["probed"] == 8
+
+
+def test_scan_cd2_delivers_non_contiguous_show_as_one_complete_group(monkeypatch, tmp_path: Path):
+    root = "/115open/test"
+    tree = {
+        root: [
+            {"name": "My.Show.S01E01.mkv", "path": root + "/My.Show.S01E01.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+            {"name": "Season 1", "path": root + "/Season 1", "is_dir": True, "size": 0, "mtime": 1},
+            {"name": "Z Other", "path": root + "/Z Other", "is_dir": True, "size": 0, "mtime": 1},
+        ],
+        root + "/Z Other": [
+            {"name": "Other.Movie.2024.mkv", "path": root + "/Z Other/Other.Movie.2024.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+        ],
+        root + "/Season 1": [
+            {"name": "My.Show.S01E02.mkv", "path": root + "/Season 1/My.Show.S01E02.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+        ],
+    }
+    monkeypatch.setattr("app.scanner.list_subfiles", lambda url, path, **kwargs: tree[path])
+    settings = Settings(str(tmp_path / "config.json"), {
+        "roots": [{"name": "test", "path": root}],
+        "concurrency": 1,
+        "scan_interval": 0,
+        "discover_batch_pause": 0,
+        "min_size_mb": 0,
+    })
+    groups = []
+    result = scan_cd2(
+        root, settings, FakeProbe(), FakeTMDB(), fast=True, on_group_done=groups.append
+    )
+
+    assert [[item.name for item in group] for group in groups] == [
+        ["My.Show.S01E01.mkv", "My.Show.S01E02.mkv"],
+        ["Other.Movie.2024.mkv"],
+    ]
+    show_items = [item for item in result["items"] if item["name"].startswith("My.Show")]
+    assert [item["group_index"] for item in show_items] == [1, 2]
+    assert {item["group_total"] for item in show_items} == {2}
+
+
+def test_scan_cd2_permanent_probe_error_does_not_cool_down(monkeypatch, tmp_path: Path):
+    root = "/115open/test"
+    entries = [{
+        "name": "Broken.mkv", "path": root + "/Broken.mkv", "is_dir": False,
+        "size": 1000, "mtime": 1,
+    }]
+    monkeypatch.setattr("app.scanner.list_subfiles", lambda *args, **kwargs: entries)
+    monkeypatch.setattr("app.scanner.download_url", lambda *args, **kwargs: "http://fake/stream")
+    monkeypatch.setattr(FakeProbe, "probe_remote", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("invalid media data")))
+    settings = Settings(str(tmp_path / "config.json"), {
+        "roots": [{"name": "test", "path": root}],
+        "concurrency": 1, "scan_interval": 0, "discover_batch_pause": 0, "min_size_mb": 0,
+    })
+    backoffs = []
+    result = scan_cd2(
+        root, settings, FakeProbe(), FakeTMDB(),
+        on_probe_backoff=lambda *args: backoffs.append(args),
+    )
+    assert backoffs == []
+    assert result["stats"]["probe_permanent"] == 1
+    assert result["items"][0]["error_kind"] == "permanent"

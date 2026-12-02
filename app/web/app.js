@@ -8,6 +8,9 @@
     tab: "dashboard",
     dashActiveLoading: false,
     items: [],
+    itemByPath: new Map(),
+    rootItems: new Map(),
+    rootGroups: new Map(),
     scan: null,
     selected: new Set(),
     groups: new Map(),
@@ -61,9 +64,12 @@
     planPreviewed: false,
     matchPath: null,
     matchChoice: null,
+    matchAuto: {},
+    matchManualInitial: {},
     mediaCache: new Map(),
     batchId: null,
     cd2Status: null,
+    cd2Verified: false,
     rootsDraft: [],
     lastTemplateField: null,
     pathPickerMode: "dirs",
@@ -110,6 +116,27 @@
   };
   const SCAN_CONFIG_KEY = "myrename.scanConfig";
 
+  function itemAt(path) {
+    return state.itemByPath.get(path);
+  }
+
+  function rebuildItemIndexes() {
+    state.itemByPath = new Map();
+    state.rootItems = new Map();
+    state.rootGroups = new Map();
+    for (const item of state.items || []) {
+      state.itemByPath.set(item.path, item);
+      const rootPath = item.rootPath || "";
+      if (!state.rootItems.has(rootPath)) state.rootItems.set(rootPath, []);
+      state.rootItems.get(rootPath).push(item);
+      if (!state.rootGroups.has(rootPath)) state.rootGroups.set(rootPath, new Map());
+      const groups = state.rootGroups.get(rootPath);
+      const key = item.match && item.match.tmdb_id ? `tmdb:${item.match.tmdb_id}` : `dir:${dirname(item.path)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+  }
+
   function saveScanConfig() {
     try {
       localStorage.setItem(SCAN_CONFIG_KEY, JSON.stringify({
@@ -126,45 +153,47 @@
   const OVERRIDES_KEY = "myrename.overrides.v1";
   const OVERRIDES_MAX = 2000;
 
-  // 手动匹配成果持久化：overrides 只存内存会丢，同步写 localStorage。
+  // SQLite 是跨设备主存储，localStorage 只在服务暂不可用时兜底。
   function persistOverrides() {
-    try {
-      if (state.overrides.size > OVERRIDES_MAX) {
-        console.warn(`overrides 超过 ${OVERRIDES_MAX} 条，跳过持久化`);
-        return;
-      }
-      const data = {};
-      for (const [path, value] of state.overrides) data[path] = value;
-      localStorage.setItem(OVERRIDES_KEY, JSON.stringify(data));
-    } catch (_) {}
+    if (state.overrides.size > OVERRIDES_MAX) {
+      toast(`匹配规则超过 ${OVERRIDES_MAX} 条，请先清理不再使用的媒体库`, true);
+      return;
+    }
+    const data = {};
+    for (const [path, value] of state.overrides) data[path] = value;
+    try { localStorage.setItem(OVERRIDES_KEY, JSON.stringify(data)); } catch (_) {}
+    api("/api/overrides", { method: "PUT", body: { overrides: data } })
+      .catch((error) => toast(`规则暂未同步到服务器，已保留在本机：${error.message}`, true));
   }
 
-  function loadOverrides() {
+  function loadOverrides(overwrite = true) {
     try {
       const data = JSON.parse(localStorage.getItem(OVERRIDES_KEY) || "null");
       if (!data || typeof data !== "object") return;
       for (const [path, value] of Object.entries(data)) {
-        if (value && typeof value === "object") state.overrides.set(path, value);
+        if (value && typeof value === "object" && (overwrite || !state.overrides.has(path))) {
+          state.overrides.set(path, value);
+        }
       }
     } catch (_) {}
   }
 
-  // 恢复扫描结果后调用：清掉已不在当前 items 里的 override，避免无限膨胀。
-  function pruneOverrides(items = state.items) {
-    const paths = new Set((items || []).map((item) => item.path));
-    let changed = false;
-    for (const path of Array.from(state.overrides.keys())) {
-      if (!paths.has(path)) {
-        state.overrides.delete(path);
-        changed = true;
-      }
+  async function syncOverrides() {
+    try {
+      const data = await api("/api/overrides");
+      const remote = data.overrides || {};
+      const hasLocalOnly = Array.from(state.overrides.keys()).some((path) => !(path in remote));
+      state.overrides = new Map(Object.entries(remote));
+      loadOverrides(false);
+      if (hasLocalOnly) persistOverrides();
+    } catch (_) {
+      // The local cache remains active when the API is temporarily unavailable.
     }
-    if (changed) persistOverrides();
   }
 
-  function setOverride(path, value) {
+  function setOverride(path, value, persist = true) {
     state.overrides.set(path, value);
-    persistOverrides();
+    if (persist) persistOverrides();
   }
 
   function deleteOverride(path) {
@@ -202,6 +231,13 @@
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
     return [h, m, s].map((v, i) => (i === 0 ? String(v) : String(v).padStart(2, "0"))).join(":");
+  };
+  const fmtEta = (seconds) => {
+    if (seconds === null || seconds === undefined) return "";
+    const value = Math.max(0, Number(seconds) || 0);
+    if (value < 60) return `约 ${Math.ceil(value)} 秒`;
+    if (value < 3600) return `约 ${Math.ceil(value / 60)} 分钟`;
+    return `约 ${(value / 3600).toFixed(1)} 小时`;
   };
   const fmtDate = (ts) => {
     if (!ts) return "—";
@@ -336,7 +372,12 @@
     if (updateHash) {
       try { history.replaceState(null, "", "#" + name); } catch (_) {}
     }
-    $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.goto === name));
+    $$(".nav-item").forEach((btn) => {
+      const active = btn.dataset.goto === name;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+    });
     $$(".page").forEach((page) => page.classList.toggle("active", page.id === "page-" + name));
     if (name === "settings") {
       fillSettings();
@@ -358,9 +399,18 @@
 
   function applySettingsTab(name) {
     if (!SETTINGS_TABS.includes(name)) name = "tmdb";
-    $$(".settings-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.settingsTab === name));
+    $$(".settings-tab").forEach((btn) => {
+      const active = btn.dataset.settingsTab === name;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+    });
     $$("[data-settings-pane]").forEach((pane) => {
-      pane.classList.toggle("hidden", pane.dataset.settingsPane !== name);
+      const key = pane.dataset.settingsPane;
+      pane.id = `settings-pane-${key}`;
+      pane.setAttribute("role", "tabpanel");
+      pane.setAttribute("aria-labelledby", `settings-tab-${key}`);
+      pane.classList.toggle("hidden", key !== name);
     });
   }
 
@@ -378,6 +428,16 @@
         const name = btn.dataset.settingsTab;
         applySettingsTab(name);
         try { localStorage.setItem(SETTINGS_TAB_KEY, name); } catch (_) {}
+      });
+      btn.addEventListener("keydown", (event) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const tabs = $$(".settings-tab");
+        const current = tabs.indexOf(btn);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+          : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        tabs[next].click();
+        tabs[next].focus();
       });
     });
     restoreSettingsTab();
@@ -410,18 +470,24 @@
         const done = Number(job.done || 0);
         const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
         const paused = !!job.paused;
-        const status = paused ? "已暂停" : (job.status === "queued" ? "排队中" : "扫描中");
+        const queueText = job.queue_position ? ` · 第 ${job.queue_position} 位` : "";
+        const status = paused ? "已暂停" : (job.status === "queued" ? `排队中${queueText}` : "扫描中");
         const progressText = total ? `${done}/${total}` : `已发现 ${job.discovered || 0}`;
+        const etaText = job.eta_seconds !== null && job.eta_seconds !== undefined ? `预计剩余 ${fmtEta(job.eta_seconds)}` : "等待可估算进度";
+        const phases = Object.entries(job.phase_counts || {})
+          .map(([key, count]) => `${statusText(key)} ${count}`).slice(0, 4).join(" · ");
         return `<div class="dash-active-row" data-dash-active="${esc(job.id)}">
           <div class="dash-active-head">
             <strong>${esc(meta.root_name || meta.root || job.id)}</strong>
-            <span class="badge ${paused ? "warn" : ""}">${status}</span>
+            <span class="badge ${paused ? "warn" : ""}">${esc(status)}</span>
             <span class="muted">${meta.mode === "organize" ? "目录整理" : "原地"}</span>
             ${meta.auto ? `<span class="badge ok">自动整理</span>` : `<span class="badge">仅扫描</span>`}
+            <button class="btn tiny ghost" data-dash-pause="${esc(job.id)}" data-paused="${paused ? "1" : "0"}" aria-label="${paused ? "继续" : "暂停"} ${esc(meta.root_name || meta.root || job.id)}">${paused ? "继续" : "暂停"}</button>
+            <button class="btn tiny ghost" data-goto="scan">查看任务</button>
           </div>
           <div class="dash-active-path">${esc(meta.root || "")}</div>
-          <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
-          <div class="progress-meta"><span>${progressText}</span><span>${total ? `${pct}%` : "枚举中"}</span></div>
+          <div class="progress" role="progressbar" aria-label="${esc(meta.root_name || "扫描进度")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="progress-bar" style="width:${pct}%"></div></div>
+          <div class="progress-meta"><span>${esc(progressText)}${phases ? ` · ${esc(phases)}` : ""}</span><span>${total ? `${pct}% · ` : "枚举中 · "}${esc(etaText)}</span></div>
           ${job.alert ? `<div class="probe-alert">${esc(job.alert)}</div>` : ""}
         </div>`;
       }).join("");
@@ -468,7 +534,7 @@
     const sources = new Set(restored.map((row) => row.source));
     const missing = new Set();
     for (const source of sources) {
-      const item = state.items.find((row) => row.path === source);
+      const item = itemAt(source);
       if (!item) {
         missing.add(source);
         continue;
@@ -506,6 +572,7 @@
             item.organized = false;
             item.autoStatus = "";
             state.items.push(item);
+            rebuildItemIndexes();
             const group = groupsForRoot(item.rootPath).find((entry) =>
               entry.group.some((member) => member.path === item.path)
             );
@@ -552,13 +619,7 @@
   }
 
   function groupsForRoot(rootPath) {
-    const grouped = new Map();
-    for (const item of state.items || []) {
-      if ((item.rootPath || "") !== rootPath) continue;
-      const key = item.match && item.match.tmdb_id ? `tmdb:${item.match.tmdb_id}` : `dir:${dirname(item.path)}`;
-      if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(item);
-    }
+    const grouped = state.rootGroups.get(rootPath) || new Map();
     return Array.from(grouped.entries()).map(([key, group]) => ({ key, group }));
   }
 
@@ -603,15 +664,16 @@
 
   function rootControlsHtml(rootPath) {
     const counts = rootScanCounts(rootPath);
+    const retryable = (state.rootItems.get(rootPath) || []).filter((item) => retryableProbeError(item)).length;
     return `<div class="root-scan-controls" data-root-controls="${esc(rootPath)}">
-      <div class="scan-tabs">
-        <button class="scan-tab ${counts.tab === "scanning" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="scanning">扫描识别中 <span class="root-scanning-count">${counts.scanning} 组</span></button>
-        <button class="scan-tab ${counts.tab === "pending" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="pending">待处理 <span class="root-pending-count">${counts.pending} 组</span></button>
-        <button class="scan-tab ${counts.tab === "done" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="done">已整理 <span class="root-done-count">${counts.done} 组</span></button>
+      <div class="scan-tabs" role="tablist" aria-label="整理状态">
+        <button class="scan-tab ${counts.tab === "scanning" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="scanning" role="tab" aria-selected="${counts.tab === "scanning"}">扫描识别中 <span class="root-scanning-count">${counts.scanning} 组</span></button>
+        <button class="scan-tab ${counts.tab === "pending" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="pending" role="tab" aria-selected="${counts.tab === "pending"}">待处理 <span class="root-pending-count">${counts.pending} 组</span></button>
+        <button class="scan-tab ${counts.tab === "done" ? "active" : ""}" data-root-status-tab="${esc(rootPath)}" data-value="done" role="tab" aria-selected="${counts.tab === "done"}">已整理 <span class="root-done-count">${counts.done} 组</span></button>
       </div>
-      <div class="scan-tabs category-tabs">
-        <button class="scan-tab ${counts.category === "all" ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="all">全部 <span class="root-all-count">${counts.groups} 组</span></button>
-        ${CATEGORY_TABS.map(({ value, label }) => `<button class="scan-tab ${counts.category === value ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="${value}">${label} <span class="root-${value}-count">${counts.categories[value]} 组</span></button>`).join("")}
+      <div class="scan-tabs category-tabs" role="tablist" aria-label="媒体类型">
+        <button class="scan-tab ${counts.category === "all" ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="all" role="tab" aria-selected="${counts.category === "all"}">全部 <span class="root-all-count">${counts.groups} 组</span></button>
+        ${CATEGORY_TABS.map(({ value, label }) => `<button class="scan-tab ${counts.category === value ? "active" : ""}" data-root-category-tab="${esc(rootPath)}" data-value="${value}" role="tab" aria-selected="${counts.category === value}">${label} <span class="root-${value}-count">${counts.categories[value]} 组</span></button>`).join("")}
       </div>
       <div class="scan-searchbar">
         <input class="input" data-root-search="${esc(rootPath)}" value="${esc(counts.search)}" placeholder="搜索片名 / 标题 / TMDB ID">
@@ -620,6 +682,7 @@
           <button type="button" class="${counts.searchMode === "fuzzy" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="fuzzy">模糊</button>
         </div>
         <button type="button" class="btn tiny ghost" data-root-expand="${esc(rootPath)}">${counts.expand === "closed" ? "全部展开" : "全部折叠"}</button>
+        <button type="button" class="btn tiny ghost" data-root-retry="${esc(rootPath)}" ${retryable && !state.reprobeBusy ? "" : "disabled"} title="仅重新探测网络异常或限流文件；永久错误请单独处理">仅重试可重试错误${retryable ? `（${retryable}）` : ""}</button>
       </div>
     </div>`;
   }
@@ -640,9 +703,21 @@
       }
       const allNode = controls.querySelector(".root-all-count");
       if (allNode) allNode.textContent = `${counts.groups} 组`;
-      controls.querySelectorAll("[data-root-status-tab]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.tab));
-      controls.querySelectorAll("[data-root-category-tab]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.category));
-      controls.querySelectorAll("[data-root-search-mode]").forEach((button) => button.classList.toggle("active", button.dataset.value === counts.searchMode));
+      controls.querySelectorAll("[data-root-status-tab]").forEach((button) => {
+        const active = button.dataset.value === counts.tab;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      controls.querySelectorAll("[data-root-category-tab]").forEach((button) => {
+        const active = button.dataset.value === counts.category;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      controls.querySelectorAll("[data-root-search-mode]").forEach((button) => {
+        const active = button.dataset.value === counts.searchMode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       const input = controls.querySelector("[data-root-search]");
       if (input && document.activeElement !== input && input.value !== counts.search) input.value = counts.search;
       const expand = controls.querySelector("[data-root-expand]");
@@ -653,6 +728,44 @@
           : (anyGroupsCollapsed(rootPath) ? "全部展开" : "全部折叠");
       }
     }
+  }
+
+  function renderSetupGuide(roots, stats) {
+    const card = $("#setup-card");
+    const hero = $("#dashboard-hero");
+    if (!card || !hero) return;
+    const returning = roots.length > 0 && (state.items.length > 0 || Number(stats.probe_cache || 0) > 0 || Number(stats.batches || 0) > 0);
+    card.classList.toggle("hidden", returning);
+    hero.classList.toggle("compact", returning);
+    const prefs = (state.status && state.status.settings && state.status.settings.scan_prefs) || {};
+    const targetsReady = roots.length > 0 && roots.every((root) => {
+      const mode = state.scanModes.get(root.path) || (prefs[root.path] || {}).mode || "organize";
+      return mode === "inplace" || !!(state.scanTargets.get(root.path) || (prefs[root.path] || {}).target_root);
+    });
+    const steps = [
+      ["tmdb", !!state.status.settings.tmdb_configured, "Token 已配置，可测试连接", "填写 Token 并测试连接"],
+      ["cd2", state.cd2Verified || roots.length > 0, "CD2 地址已验证或已有媒体库", "确认已有 CD2 地址可达"],
+      ["roots", roots.length > 0, `已添加 ${roots.length} 个媒体库`, "选择需要整理的目录"],
+      ["target", targetsReady, "所有媒体库均已确认整理方式与目标", "目录整理需逐库选择目标；原地模式不移动文件"],
+      ["sample", state.items.length > 0 || Number(stats.probe_cache || 0) > 0, "已有扫描结果，请核对匹配和名称", "先仅扫描一个媒体库，检查匹配和最终名称"],
+    ];
+    for (const [key, ready, doneText, pendingText] of steps) {
+      const item = card.querySelector(`[data-setup-step="${key}"]`);
+      if (!item) continue;
+      item.classList.toggle("done", ready);
+      const text = item.querySelector("[data-setup-state]");
+      if (text) text.textContent = ready ? doneText : pendingText;
+    }
+  }
+
+  function syncGlobalPauseButton() {
+    const button = $("#btn-pause-all");
+    if (!button) return;
+    const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
+    const resume = active.length > 0 && active.every((task) => task.paused);
+    button.textContent = resume ? "全部继续" : "全部暂停";
+    button.disabled = !active.length;
+    button.setAttribute("aria-pressed", resume ? "true" : "false");
   }
 
   function renderStatus() {
@@ -684,6 +797,7 @@
         <div class="v">${stats.renamed_ops || 0}</div>
         <div class="s">${stats.batches || 0} 个批次记录</div>
       </div>`;
+    renderSetupGuide(roots, stats);
 
     const container = $("#scan-roots");
     if (!container) return;
@@ -699,12 +813,13 @@
       const stageText = task && task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
       const currentName = task && task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
       const discoveredText = task && task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
+      const etaText = task && task.status === "running" && task.etaSeconds !== null && task.etaSeconds !== undefined ? ` · 剩余 ${fmtEta(task.etaSeconds)}` : "";
       const status = task
-        ? (task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}` : task.status === "done" ? "完成" : task.status === "cancelled" ? "已中断" : task.status)
+        ? (task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}${etaText}` : task.status === "done" ? "完成" : task.status === "cancelled" ? "已中断" : task.status === "queued" ? `排队中${task.queuePosition ? ` · 第 ${task.queuePosition} 位` : ""}` : task.status)
         : "未开始";
       return `<div class="scan-root-choice ${collapsed ? "collapsed" : ""}" data-root-card="${esc(root.path)}">
         <div class="scan-root-main">
-          <button class="root-collapse" data-root-collapse="${esc(root.path)}" title="${collapsed ? "展开" : "收起"}">${collapsed ? "▸" : "▾"}</button>
+          <button class="root-collapse" data-root-collapse="${esc(root.path)}" title="${collapsed ? "展开" : "收起"}" aria-label="${collapsed ? "展开" : "收起"} ${esc(root.name)}" aria-expanded="${!collapsed}">${collapsed ? "▸" : "▾"}</button>
           <span class="badge web">${esc((root.provider || "cd2").toUpperCase())}</span>
           <span class="scan-root-info"><span class="scan-root-name copyable" data-copy="${esc(root.name)}" data-copy-label="媒体库名称" title="点击复制名称">${esc(root.name)}</span><span class="scan-root-path copyable" data-copy="${esc(root.path)}" data-copy-label="路径" title="点击复制路径">${esc(root.path)}</span></span>
           <label class="root-inline-field"><span class="root-field-label">整理方式</span>
@@ -717,7 +832,7 @@
             <input readonly value="${esc(target)}" placeholder="选择该媒体库的整理目标">
             <button class="btn tiny ghost" data-scan-target="${esc(root.path)}" ${running ? "disabled" : ""}>选择</button>
           </label>` : ""}
-          <button class="scan-root-remove" data-scan-remove="${esc(root.path)}" title="删除媒体库">×</button>
+          <button class="scan-root-remove" data-scan-remove="${esc(root.path)}" title="删除媒体库" aria-label="删除媒体库 ${esc(root.name)}">×</button>
         </div>
         <div class="scan-root-actions">
           <label class="check"><input type="checkbox" data-scan-fast="${esc(root.path)}" ${state.scanFastRoots.has(root.path) ? "checked" : ""} ${running ? "disabled" : ""}> <span>快速</span></label>
@@ -727,7 +842,7 @@
           <button class="btn tiny danger" data-root-cancel="${task ? esc(task.jobId) : ""}" ${running ? "" : "disabled"}>中断</button>
           <span class="scan-root-status" title="${esc(task && task.currentFile ? task.currentFile : status)}">${esc(status)}</span>
         </div>
-        ${task ? `<div class="root-progress"><div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
+        ${task ? `<div class="root-progress"><div class="progress" role="progressbar" aria-label="${esc(root.name)}进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
         <div class="probe-alert ${task && task.alert ? "" : "hidden"}">${esc(task && task.alert || "")}</div>
         ${state.restartLost && state.restartLost[root.path] ? `<div class="probe-alert warn">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}
         ${collapsed ? "" : rootControlsHtml(root.path)}
@@ -739,6 +854,7 @@
     if ($("#btn-scan-all")) $("#btn-scan-all").disabled = !hasRoots;
     if ($("#btn-scan-all-only")) $("#btn-scan-all-only").disabled = !hasRoots;
     if ($("#btn-cancel-all")) $("#btn-cancel-all").disabled = !hasActive;
+    syncGlobalPauseButton();
     renderItems();
   }
 
@@ -748,6 +864,7 @@
     $("#btn-scan-all").addEventListener("click", () => startAllRoots(true).catch((error) => toast(error.message, true)));
     $("#btn-scan-all-only").addEventListener("click", () => startAllRoots(false).catch((error) => toast(error.message, true)));
     $("#btn-cancel-all").addEventListener("click", cancelAllRoots);
+    $("#btn-pause-all").addEventListener("click", () => pauseAllRoots().catch((error) => toast(error.message, true)));
     $("#btn-probe-pick").addEventListener("click", () => openPathPicker("file").catch((error) => toast(error.message, true)));
     $("#btn-probe-pick-dir").addEventListener("click", () => openPathPicker("dirs", "preview").catch((error) => toast(error.message, true)));
     $("#btn-preview-target").addEventListener("click", () => openPathPicker("dirs", "target").catch((error) => toast(error.message, true)));
@@ -938,6 +1055,14 @@
         renderStatus();
         return;
       }
+      const retryButton = event.target.closest("[data-root-retry]");
+      if (retryButton) {
+        const rootPath = retryButton.dataset.rootRetry;
+        const paths = (state.rootItems.get(rootPath) || [])
+          .filter((item) => retryableProbeError(item)).map((item) => item.path);
+        reprobePaths(paths).catch((error) => toast(error.message, true));
+        return;
+      }
       const expandButton = event.target.closest("[data-root-expand]");
       if (expandButton) {
         const rootPath = expandButton.dataset.rootExpand;
@@ -982,9 +1107,7 @@
         const group = state.groups.get(seasonAction.dataset.groupId) || [];
         const season = Number(seasonAction.dataset.season);
         const vkey = seasonAction.dataset.version;
-        const paths = group
-          .filter((item) => effectiveSeason(item) === season && (vkey == null || versionKey(item) === vkey))
-          .map((item) => item.path);
+        const paths = seasonVersionItems(group, season, vkey).map((item) => item.path);
         if (!paths.length) return;
         state.matchGroupPaths = paths;
         state.matchScope = vkey != null ? "version" : "season";
@@ -999,7 +1122,7 @@
         const first = group[0];
         if (first) {
           if (groupAction.dataset.groupAction === "reprobe") {
-            reprobePaths(group.filter((item) => item.error || state.itemIssues[item.path]).map((item) => item.path))
+            reprobePaths(group.filter((item) => retryableProbeError(item)).map((item) => item.path))
               .catch((error) => toast(error.message, true));
             return;
           }
@@ -1010,18 +1133,11 @@
               toast("该媒体库正在扫描，请等扫描完成后再整理", true);
               return;
             }
-            const failures = group.flatMap((item) => {
-              const missing = requiredMissing(item);
-              return missing.length ? [{ item, missing }] : [];
-            });
-            if (failures.length) {
-              showFailureModal(group);
-              return;
-            }
-            state.selected = new Set(group.map((item) => item.path));
-            renderItems();
-            updateSelection();
-            previewGroupPlan(group);
+            // Organize keeps the existing TMDB identity but offers the same
+            // technical-field editor as matching before building the preview.
+            state.matchGroupPaths = group.map((item) => item.path);
+            state.matchScope = "organize";
+            openMatch(first.path);
             return;
           }
           state.matchGroupPaths = group.map((item) => item.path);
@@ -1037,10 +1153,7 @@
         const group = state.groups.get(row.dataset.groupId) || [];
         const season = Number(row.dataset.season);
         const vkey = row.dataset.version;
-        const paths = group.filter((item) => {
-          const value = item.release && item.release.season != null ? Number(item.release.season) : -1;
-          return value === season && (vkey == null || versionKey(item) === vkey);
-        }).map((item) => item.path);
+        const paths = seasonVersionItems(group, season, vkey).map((item) => item.path);
         paths.forEach((path) => {
           if (seasonBox.checked) state.selected.add(path);
           else state.selected.delete(path);
@@ -1153,6 +1266,7 @@
       state.items.filter((item) => item.rootPath === rootPath).map((item) => item.path)
     );
     state.items = state.items.filter((item) => item.rootPath !== rootPath);
+    rebuildItemIndexes();
     for (const path of removed) {
       state.selected.delete(path);
       deleteOverride(path);
@@ -1182,8 +1296,6 @@
     const root = (state.status && state.status.roots || []).find((entry) => entry.path === path);
     if (!root) return toast("媒体库不存在", true);
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
-    const limit = (state.status && state.status.settings && state.status.settings.max_parallel_scans) || 5;
-    if (active.length >= limit) return toast(`最多同时执行 ${limit} 组，请等待已有任务完成`, true);
     if (!active.length) state.scanSession += 1;
     const session = state.scanSession;
     const existing = state.scanTasks.find((task) => task.path === path);
@@ -1193,7 +1305,8 @@
     if (autoOrganize && mode === "organize" && !state.scanTargets.get(path)) {
       return toast(`请先为 ${root.name} 选择目录整理目标`, true);
     }
-    if (autoOrganize && !skipConfirm && !(await confirmDialog(`将扫描 ${root.name} 并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "开始整理？", okText: "整理" }))) return;
+    const autoConfirm = `媒体库：${root.name}（1 个）\n整理方式：${mode === "organize" ? "目录整理" : "原地重命名"}\n目标目录：${mode === "organize" ? state.scanTargets.get(path) : "不移动文件"}\n\n仅自动执行完整分组、高置信或已手动确认匹配、必要字段完整且无冲突的项目。低置信度、冲突及超过 200 个文件的单组会保留在待确认；实际改动可在历史中撤销。`;
+    if (autoOrganize && !skipConfirm && !(await confirmDialog(autoConfirm, { title: "开始整理？", okText: "整理", danger: true }))) return;
     const fast = state.scanFastRoots.has(path);
     const refresh = state.forceRescan.has(path);
     clearRootScanState(path);
@@ -1210,6 +1323,7 @@
       jobId: data.job_id, name: root.name, path, mode, auto: autoOrganize,
       targetRoot: state.scanTargets.get(path) || "",
       status: "queued", done: 0, total: 0, error: "", message: "", logs: [],
+      stateVersions: { auto: 0, item: 0, issue: 0 },
       session,
     };
     state.scanTasks = state.scanTasks.filter((entry) => entry.path !== path).concat(task);
@@ -1221,21 +1335,30 @@
   async function startAllRoots(autoOrganize) {
     const roots = (state.status && state.status.roots) || [];
     const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
-    const limit = (state.status && state.status.settings && state.status.settings.max_parallel_scans) || 5;
-    const slots = Math.max(0, limit - active.length);
     const candidates = roots.filter((root) => !active.some((task) => task.path === root.path));
-    if (!slots) return toast(`最多同时执行 ${limit} 组，请等待已有任务完成`, true);
     if (!candidates.length) return toast("没有可启动的媒体库", true);
     if (autoOrganize) {
       const missing = candidates.find((root) => (state.scanModes.get(root.path) || "organize") === "organize" && !state.scanTargets.get(root.path));
       if (missing) return toast(`请先为 ${missing.name} 选择目录整理目标`, true);
-      if (!(await confirmDialog(`将启动全部目录（最多 ${limit} 组）并按每个分组自动整理；信息不完整的分组会跳过。`, { title: "全部整理？", okText: "全部整理", danger: true }))) return;
+      const destinations = candidates.map((root) => {
+        const mode = state.scanModes.get(root.path) || "organize";
+        return `${root.name} → ${mode === "organize" ? state.scanTargets.get(root.path) : "原地重命名（不移动文件）"}`;
+      }).join("\n");
+      if (!(await confirmDialog(`将 ${candidates.length} 个媒体库加入自动整理队列：\n${destinations}\n\n仅自动执行完整分组、高置信或已手动确认匹配、必要字段完整且无冲突的项目；低置信度、冲突及超过 200 个文件的单组会保留在待确认。`, { title: "全部整理？", okText: "加入队列", danger: true }))) return;
     }
-    const batch = candidates.slice(0, slots);
-    for (const root of batch) {
-      await startRootScan(root.path, autoOrganize, false, true);
+    for (const root of candidates) {
+      await startRootScan(root.path, autoOrganize, true, true);
     }
-    if (candidates.length > batch.length) toast(`已启动 ${batch.length} 组，其余请等待`);
+    toast(`已将 ${candidates.length} 个媒体库加入任务队列`);
+    pollTasks();
+  }
+
+  async function pauseAllRoots() {
+    const active = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
+    if (!active.length) return toast("没有运行或排队中的任务");
+    const resume = active.every((task) => task.paused);
+    await api(`/api/jobs/${resume ? "resume-all" : "pause-all"}`, { method: "POST", body: {} });
+    toast(resume ? "已继续全部任务" : "已暂停全部任务");
     pollTasks();
   }
 
@@ -1282,22 +1405,30 @@
         task.message = job.message || "";
         task.logs = job.logs || [];
         task.currentFile = job.current_file || "";
+        task.etaSeconds = job.eta_seconds;
+        task.queuePosition = job.queue_position || 0;
+        task.phaseCounts = job.phase_counts || {};
         if (job.status === "queued" || job.status === "running") {
           const since = task.partialCount || 0;
-          const partial = await api(`/api/jobs/${task.jobId}/partial?since=${since}`);
+          const versions = task.stateVersions || { auto: 0, item: 0, issue: 0 };
+          const query = new URLSearchParams({
+            since: String(since), auto_since: String(versions.auto || 0),
+            item_since: String(versions.item || 0), issue_since: String(versions.issue || 0),
+          });
+          const partial = await api(`/api/jobs/${task.jobId}/partial?${query}`);
           const fresh = partial.items || [];
-          const previousStates = JSON.stringify(task.autoStates || {});
           task.partialItems = (task.partialItems || []).concat(fresh);
-          task.partialCount = partial.total || task.partialItems.length;
-          task.autoStates = partial.auto_states || {};
-          task.itemStates = partial.item_states || {};
-          task.itemIssues = partial.item_issues || {};
+          task.partialCount = task.partialItems.length;
+          task.autoStates = Object.assign(task.autoStates || {}, partial.auto_states || {});
+          task.itemStates = Object.assign(task.itemStates || {}, partial.item_states || {});
+          task.itemIssues = Object.assign(task.itemIssues || {}, partial.item_issues || {});
+          task.stateVersions = partial.state_versions || versions;
           task.scanStage = partial.scan_stage || "";
           // 服务重启导致内存态丢失时标记该媒体库，卡片提示用户重新扫描。
           if (partial.restart_lost === true && !(partial.items || []).length) {
             state.restartLost[task.path] = true;
           }
-          if (fresh.length || JSON.stringify(task.autoStates) !== previousStates) partialChanged = true;
+          if (fresh.length || Object.keys(partial.auto_states || {}).length || Object.keys(partial.item_states || {}).length || Object.keys(partial.item_issues || {}).length) partialChanged = true;
         }
       }));
       // 已完成但本页尚未取过 result 的任务：补取 result，供非终态分支重建
@@ -1357,6 +1488,7 @@
             return;
           }
           state.items = partialItems;
+          rebuildItemIndexes();
           const active = document.activeElement;
           if (active && active.closest("[data-root-results]") && ["SELECT", "INPUT", "TEXTAREA"].includes(active.tagName)) {
             state.pendingScanRender = true;
@@ -1370,7 +1502,9 @@
         state.pollTimer = setTimeout(pollTasks, 2000);
         return;
       }
-      const payloads = await Promise.all(done.map((task) => api(`/api/jobs/${task.jobId}/result`)));
+      const payloads = await Promise.all(done.map((task) => task.result
+        ? Promise.resolve({ result: task.result })
+        : api(`/api/jobs/${task.jobId}/result`)));
       if (epoch !== state.scanEpoch) return;
       const items = [];
       const seen = new Set();
@@ -1439,6 +1573,7 @@
       }, { groups: 0, ok: 0, skipped: 0, failed: 0, renamed: 0, cleaned: 0 });
       state.autoStats = auto;
       state.items = items.filter((item) => !state.appliedPaths.has(item.path));
+      rebuildItemIndexes();
       state.selected.clear();
       for (const task of state.scanTasks) {
         if (state.scanTabsByRoot.get(task.path) !== "scanning") continue;
@@ -1471,6 +1606,7 @@
   }
 
   function updateRootProgress() {
+    syncGlobalPauseButton();
     for (const card of $$("[data-root-card]")) {
       const path = card.dataset.rootCard;
       const task = state.scanTasks.find((entry) => entry.path === path);
@@ -1480,11 +1616,20 @@
       const stageText = task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
       const currentName = task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
       const discoveredText = task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
-      const status = task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}` : task.status === "done" ? "完成" : task.status;
+      const etaText = task.status === "running" && task.etaSeconds !== null && task.etaSeconds !== undefined ? ` · 剩余 ${fmtEta(task.etaSeconds)}` : "";
+      const status = task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}${etaText}` : task.status === "done" ? "完成" : task.status === "queued" ? `排队中${task.queuePosition ? ` · 第 ${task.queuePosition} 位` : ""}` : task.status;
       const statusNode = card.querySelector(".scan-root-status");
       if (statusNode) statusNode.textContent = status;
       const bar = card.querySelector(".root-progress .progress-bar");
-      if (bar) bar.style.width = `${pct}%`;
+      if (bar) {
+        bar.style.width = `${pct}%`;
+        if (bar.parentElement) bar.parentElement.setAttribute("aria-valuenow", String(pct));
+      }
+      const pauseButton = card.querySelector("[data-root-pause]");
+      if (pauseButton) {
+        pauseButton.dataset.paused = task.paused ? "1" : "0";
+        pauseButton.textContent = task.paused ? "继续" : "暂停";
+      }
       const meta = card.querySelector(".root-progress .progress-meta");
       if (meta) meta.innerHTML = `<span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span>`;
       const alert = card.querySelector(".probe-alert");
@@ -1660,6 +1805,23 @@
 
   const PENDING_STATUSES = new Set(["review", "incomplete", "probe_error", "error", "conflict", "skipped"]);
 
+  function retryableProbeError(item) {
+    if (!item) return false;
+    if (item.error) return item.error_kind !== "permanent";
+    return !!state.itemIssues[item.path] && item.error_kind !== "permanent";
+  }
+
+  function groupMatchesStatus(group, filter) {
+    if (filter === "all") return true;
+    if (filter === "missing_fields") return group.some((item) => requiredMissing(item).length > 0);
+    if (filter === "permanent_error") return group.some((item) => item.error_kind === "permanent");
+    if (filter === "retryable_error") return group.some((item) => item.error && retryableProbeError(item));
+    if (filter === "probe_error") return group.some((item) => !!item.error);
+    if (filter === "review") return groupStatusFor(group) === "review" || group.some((item) => !item.match);
+    if (filter === "matched") return group.every((item) => !!item.match);
+    return groupStatusFor(group) === filter;
+  }
+
   function groupStatusBucket(group, running) {
     if (groupOrganized(group)) return "done";
     const status = groupStatusFor(group);
@@ -1779,25 +1941,18 @@
   }
 
   function renderItems() {
-    const items = state.items;
+    rebuildItemIndexes();
     state.groups = new Map();
     let index = 0;
     const containers = $$("[data-root-results]");
     for (const container of containers) {
       const rootPath = container.dataset.rootResults;
-      const rootItems = items.filter((item) => (item.rootPath || "") === rootPath);
+      const rootItems = state.rootItems.get(rootPath) || [];
       if (!rootItems.length) {
         container.innerHTML = `<div class="empty root-empty">暂无扫描结果</div>`;
         continue;
       }
-      const grouped = new Map();
-      for (const item of rootItems) {
-        const key = item.match && item.match.tmdb_id
-          ? `tmdb:${item.match.tmdb_id}`
-          : `dir:${dirname(item.path)}`;
-        if (!grouped.has(key)) grouped.set(key, []);
-        grouped.get(key).push(item);
-      }
+      const grouped = state.rootGroups.get(rootPath) || new Map();
       const entries = Array.from(grouped.entries()).map(([key, group]) => ({
         key, group,
         time: Math.max(...group.map((item) => Number(item.seen_at || item.mtime || 0))),
@@ -1820,14 +1975,7 @@
         return groupStatusBucket(group, counts.running) === tab;
       });
       const statusFilter = state.scanStatusFilters.get(rootPath) || "all";
-      const filteredEntries = statusFilter === "all" ? tabEntries : tabEntries.filter(({ group }) => {
-        const groupPath = dirname(group[0].path);
-        const auto = (state.autoStates || {})[groupPath];
-        if (auto && auto.status) return auto.status === statusFilter;
-        if (statusFilter === "matched") return group.every((item) => !!item.match);
-        if (statusFilter === "review") return group.some((item) => !item.match);
-        return false;
-      });
+      const filteredEntries = tabEntries.filter(({ group }) => groupMatchesStatus(group, statusFilter));
       const viewItems = filteredEntries.flatMap(({ group }) => group);
       const viewMatched = viewItems.filter((item) => !!item.match).length;
       const viewFailed = viewItems.length - viewMatched;
@@ -1858,9 +2006,13 @@
             ${viewFailed ? `<span class="chip warn">未匹配<strong>${viewFailed}</strong> 个文件</span>` : ""}
           </div>
           <div class="inline-actions">
-            <select data-scan-status-filter="${esc(rootPath)}" class="input short">
+            <select data-scan-status-filter="${esc(rootPath)}" class="input short" aria-label="按待处理原因筛选">
               <option value="all" ${statusFilter === "all" ? "selected" : ""}>全部状态</option>
-              <option value="review" ${statusFilter === "review" ? "selected" : ""}>待确认</option>
+              <option value="review" ${statusFilter === "review" ? "selected" : ""}>缺匹配 / 待确认</option>
+              <option value="missing_fields" ${statusFilter === "missing_fields" ? "selected" : ""}>缺少必要字段</option>
+              <option value="conflict" ${statusFilter === "conflict" ? "selected" : ""}>目标冲突</option>
+              <option value="retryable_error" ${statusFilter === "retryable_error" ? "selected" : ""}>可重试错误</option>
+              <option value="permanent_error" ${statusFilter === "permanent_error" ? "selected" : ""}>永久错误（勿批量重试）</option>
               <option value="probing" ${statusFilter === "probing" ? "selected" : ""}>探测中</option>
               <option value="recognized" ${statusFilter === "recognized" ? "selected" : ""}>已识别</option>
               <option value="matched" ${statusFilter === "matched" ? "selected" : ""}>已匹配</option>
@@ -1868,7 +2020,7 @@
               <option value="organizing" ${statusFilter === "organizing" ? "selected" : ""}>整理中</option>
               <option value="done" ${statusFilter === "done" ? "selected" : ""}>已整理</option>
               <option value="incomplete" ${statusFilter === "incomplete" ? "selected" : ""}>待补全</option>
-              <option value="probe_error" ${statusFilter === "probe_error" ? "selected" : ""}>探测异常</option>
+              <option value="probe_error" ${statusFilter === "probe_error" ? "selected" : ""}>全部探测异常</option>
               <option value="skipped" ${statusFilter === "skipped" ? "selected" : ""}>已跳过</option>
               <option value="error" ${statusFilter === "error" ? "selected" : ""}>整理失败</option>
             </select>
@@ -1899,7 +2051,7 @@
       container.querySelectorAll(".season-head").forEach((row) => {
         const group = state.groups.get(row.dataset.groupId) || [];
         const season = Number(row.dataset.season);
-        const seasonItems = group.filter((item) => effectiveSeason(item) === season);
+        const seasonItems = seasonVersionItems(group, season, row.dataset.version);
         const box = row.querySelector("[data-season-select]");
         if (!box) return;
         const count = seasonItems.filter((item) => state.selected.has(item.path)).length;
@@ -1971,12 +2123,7 @@
   // 一季内若存在多个版本签名，按版本拆子组渲染：每个版本有自己的徽标与
   // 「匹配本版本」入口，手动补全只作用于该版本，避免跨版本覆盖。
   function renderSeasonFiles(id, season, seasonItems, alt, rootExpand) {
-    const versions = new Map();
-    for (const item of seasonItems) {
-      const vk = versionKey(item);
-      if (!versions.has(vk)) versions.set(vk, []);
-      versions.get(vk).push(item);
-    }
+    const versions = versionGroups(seasonItems);
     if (versions.size <= 1) return seasonItems.map((item) => fileRow(item, true, alt)).join("");
     let html = "";
     let index = 0;
@@ -1989,7 +2136,15 @@
       const rep = items.find((i) => i.media) || items[0];
       const rv = (rep.media || {}).video || {};
       const rh = rv.hdr || {};
-      const tags = [sourceLabel(rep.release || {}), rv.resolution, rh.display || rh.label, fpsTag(rv.fps_text || rv.fps)].filter(Boolean);
+      const rr = rep.release || {};
+      const tags = [
+        effectiveSource(rep) || sourceLabel(rr),
+        rv.resolution || rr.resolution_hint,
+        rv.codec_short || rv.codec || rr.video_codec_hint,
+        rh.display || rh.label || (rr.hdr_hints || []).join("."),
+        rv.bit_depth ? `${rv.bit_depth}bit` : "",
+        fpsTag(rv.fps_text || rv.fps) || (rr.fps_hint ? `${rr.fps_hint}fps` : ""),
+      ].filter(Boolean);
       html += `<tr class="season-head version-head" data-season-id="${versionId}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
         <td colspan="8">
           <button class="season-toggle" data-season-toggle="${versionId}">${vCollapsed ? "▸" : "▾"} 版本 ${index}</button>
@@ -2002,7 +2157,7 @@
           </span>
         </td>
       </tr>`;
-      if (!vCollapsed) html += items.map((item) => fileRow(item, true, alt)).join("");
+      if (!vCollapsed) html += items.map((item) => fileRow(item, true, alt, false, true)).join("");
     }
     return html;
   }
@@ -2038,8 +2193,12 @@
     if (video.fps_text || video.fps) badges.push(`<span class="badge">${esc(fpsTag(video.fps_text || video.fps))}</span>`);
     if (bestAudio.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(bestAudio.label))}</span>`);
     if (match && (match.platforms || []).length) badges.push(`<span class="badge web" title="TMDB 播放平台">${esc(match.platforms.join(" / "))}</span>`);
-    const versionCount = isTv ? new Set(group.map(versionKey)).size : 1;
-    if (versionCount > 1) badges.push(`<span class="badge web" title="同一季集存在多个 release 版本，按版本子组分别匹配/补全">${versionCount} 版本</span>`);
+    const versionsBySeason = isTv ? versionSummary(group) : new Map();
+    const multiVersionSeasons = Array.from(versionsBySeason.entries()).filter(([, count]) => count > 1);
+    if (multiVersionSeasons.length) {
+      const detail = multiVersionSeasons.map(([season, count]) => `${season >= 0 ? `Season ${season}` : "未分季"}: ${count} 个版本`).join("；");
+      badges.push(`<span class="badge web" title="${esc(detail)}；各季内按版本子组分别匹配/补全">多版本</span>`);
+    }
     if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
     if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
     const matchLine = match
@@ -2048,7 +2207,7 @@
         ? `待确认 · ${esc(candidates[0].title || "")} 等 ${candidates.length} 个候选`
         : "未匹配 · 可手动搜索";
     // Movies stay expanded: one movie can have multiple versions/files.
-    const autoCollapsed = !!(isTv && match && !missingFields.length && (match.score || 0) >= 0.999);
+    const autoCollapsed = !!(isTv && match && !missingFields.length && !multiVersionSeasons.length && (match.score || 0) >= 0.999);
     const rootPath = representative.rootPath || (group[0] && group[0].rootPath) || "";
     const probing = group.some((item) => state.reprobePaths.has(item.path));
     const collapsed = groupCollapsed(key, autoCollapsed, rootPath);
@@ -2121,6 +2280,7 @@
               <button class="season-toggle" data-season-toggle="${seasonId}">${seasonCollapsed ? "▸" : "▾"} ${esc(label)}</button>
               <input type="checkbox" data-season-select aria-label="选择 ${esc(label)}" class="season-check"${seasonItems.every(itemOrganized) ? " disabled" : ""}>
               <span class="badge group-file-count">${seasonItems.length} 个文件</span>
+              ${(versionsBySeason.get(season) || 1) > 1 ? `<span class="badge web">${versionsBySeason.get(season)} 版本</span>` : ""}
               <span class="season-actions">
                 <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}"${seasonItems.every(itemOrganized) ? " disabled" : ""}>匹配本季</button>
                 <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}">信息</button>
@@ -2136,8 +2296,8 @@
     return `<tbody class="media-block${alt ? " alt" : ""}"><tr class="media-group-head" data-group-id="${id}" data-group-key="${esc(key)}" data-root="${esc(rootPath)}" data-auto-collapsed="${autoCollapsed ? "1" : "0"}">
       <td colspan="8">
         <div class="media-group-head-inner">
-          <button class="group-collapse" data-group-toggle title="${collapsed ? "展开" : "收起"}">${collapsed ? "▸" : "▾"}</button>
-          <input type="checkbox" data-group-select aria-label="选择本组"${organized ? " disabled" : ""}>
+          <button class="group-collapse" data-group-toggle title="${collapsed ? "展开" : "收起"}" aria-label="${collapsed ? "展开" : "收起"} ${esc(title)}" aria-expanded="${!collapsed}">${collapsed ? "▸" : "▾"}</button>
+          <input type="checkbox" data-group-select aria-label="选择本组 ${esc(title)}"${organized ? " disabled" : ""}>
           ${poster}
           <div class="media-group-main">
             <div class="group-title copyable" data-copy="${esc(title)}" data-copy-label="标题" title="点击复制标题">${esc(title)}${match && match.tmdb_id ? `<span class="group-tmdb-id copyable" data-copy="${match.tmdb_id}" data-copy-label="TMDB ID" title="点击复制 TMDB ID">TMDB ${match.tmdb_id}</span>` : ""}<span class="badge group-file-count">${seasonText ? `${esc(seasonText)} · ` : ""}${countText}</span></div>
@@ -2146,7 +2306,7 @@
             <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err" title="${esc(representative.error || state.itemIssues[representative.path] || "")}">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
-            ${group.some((item) => item.error || state.itemIssues[item.path]) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重新探测"}</button>` : ""}
+            ${group.some((item) => retryableProbeError(item)) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重试可恢复错误"}</button>` : ""}
             <button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>
             <button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>
             <button class="btn tiny ghost" data-group-action="media">信息</button>
@@ -2156,7 +2316,7 @@
     </tr>` + fileRows + `</tbody>`;
   }
 
-  function fileRow(item, seasonFile = false, alt = false, hideActions = false) {
+  function fileRow(item, seasonFile = false, alt = false, hideActions = false, versionFile = false) {
     const selected = state.selected.has(item.path);
     const newName = item.proposed || "";
     const same = newName === item.name;
@@ -2164,8 +2324,8 @@
     const newDir = item.proposed_folder || (newName ? oldDir : "");
     // 扫描闸门失败的补全提示（后端 item_issues），与 item.error 一样可重新探测。
     const issue = (state.itemIssues || {})[item.path];
-    return `<tr class="group-file ${seasonFile ? "season-file" : ""}${alt ? " alt" : ""}" data-path="${esc(item.path)}">
-      <td class="col-check"><input type="checkbox" data-select ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
+    return `<tr class="group-file ${seasonFile ? "season-file" : ""}${versionFile ? " version-file" : ""}${alt ? " alt" : ""}" data-path="${esc(item.path)}">
+      <td class="col-check"><input type="checkbox" data-select aria-label="选择文件 ${esc(item.name)}" ${selected ? "checked" : ""}${itemOrganized(item) ? " disabled" : ""}></td>
       <td colspan="6">
         <div class="file-lines">
           <div class="file-name-line old"><span class="fl-label">原文件名：</span><span class="copyable" data-copy="${esc(item.name)}" data-copy-label="原文件名" title="点击复制原文件名">${esc(item.name)}</span>${item.autoStatus && item.autoStatus !== "recognized" ? `<span class="file-status ${esc(item.autoStatus)}">${statusText(item.autoStatus)}</span>` : ""}${issue ? `<span class="badge warn" title="${esc(issue)}">补全</span>` : ""}${item.error ? `<span class="badge err" title="${esc(item.error)}">探测失败</span>` : ""}</div>
@@ -2181,7 +2341,7 @@
 
   function updateSelection() {
     const selectedItems = Array.from(state.selected)
-      .map((path) => state.items.find((row) => row.path === path))
+      .map((path) => itemAt(path))
       .filter((item) => item && !itemOrganized(item));
     const selectedPaths = selectedItems.map((item) => item.path);
     const groupCount = selectedGroups(selectedPaths).length;
@@ -2241,6 +2401,7 @@
       audio: best.label || "",
     };
     state.matchAuto = auto;
+    state.matchManualInitial = {};
     for (const [id, key] of MANUAL_FIELDS) {
       const value = (manual && manual[key]) || auto[key] || "";
       if (id === "match-audio") {
@@ -2250,21 +2411,36 @@
       } else {
         $("#" + id).value = "";
       }
+      state.matchManualInitial[key] = $("#" + id).value;
     }
   }
 
-  function readManualFields() {
-    const manual = {};
+  // Only controls the user actually changed become a group-wide edit. This keeps
+  // version-specific fields on every other file intact when a show/season is saved.
+  // null means "return this field to each file's own auto-detected value".
+  function readManualFieldEdits() {
+    const edits = {};
     const auto = state.matchAuto || {};
+    const initial = state.matchManualInitial || {};
     for (const [id, key] of MANUAL_FIELDS) {
       const value = $("#" + id).value.trim();
-      if (value && value !== (auto[key] || "")) manual[key] = value;
+      if (value === String(initial[key] || "")) continue;
+      edits[key] = value && value !== (auto[key] || "") ? value : null;
+    }
+    return edits;
+  }
+
+  function mergeManualEdits(current, edits) {
+    const manual = { ...(current || {}) };
+    for (const [key, value] of Object.entries(edits || {})) {
+      if (value == null || value === "") delete manual[key];
+      else manual[key] = value;
     }
     return manual;
   }
 
   function openMatch(path) {
-    const item = state.items.find((row) => row.path === path);
+    const item = itemAt(path);
     if (!item) return;
     if (!state.matchGroupPaths) state.matchGroupPaths = null;
     state.matchPath = path;
@@ -2273,36 +2449,54 @@
     const override = state.overrides.get(path) || {};
     const match = item.match || {};
     const editedTargetCount = (state.matchGroupPaths || [path]).length;
-    $("#match-title").textContent = item.name;
+    const showScope = state.matchScope === "show";
+    const seasonScope = state.matchScope === "season";
+    const versionScope = state.matchScope === "version";
+    const organizeScope = state.matchScope === "organize";
+    const groupLabel = (match.media_type || release.media_type) === "tv" ? "整剧匹配" : "本组匹配";
+    $("#match-eyebrow").textContent = organizeScope ? "ORGANIZE FIELDS" : "TMDB MATCH";
+    $("#match-title").textContent = organizeScope ? `${basename(displayDir(item))} · 整理字段` : item.name;
     $("#match-tmdb-id").value = match.tmdb_id || override.tmdb_id || "";
     $("#match-query").value = override.title || match.title || release.title || "";
     $("#match-type").value = override.media_type || match.media_type || release.media_type || "movie";
     $("#match-year").value = override.year || match.year || release.year || "";
-    const showScope = state.matchScope === "show";
-    const seasonScope = state.matchScope === "season";
-    const versionScope = state.matchScope === "version";
-    const groupLabel = (match.media_type || release.media_type) === "tv" ? "整剧匹配" : "本组匹配";
-    $("#match-scope").textContent = showScope
-      ? `${groupLabel} · ${editedTargetCount} 个文件`
-      : seasonScope
-        ? `单季匹配 · Season ${override.season || release.season || "?"} · ${editedTargetCount} 个文件`
-        : versionScope
-          ? `单版本匹配 · ${editedTargetCount} 个文件`
-          : "单文件匹配";
+    $("#match-scope").textContent = organizeScope
+      ? `整理本组 · ${editedTargetCount} 个文件`
+      : showScope
+        ? `${groupLabel} · ${editedTargetCount} 个文件`
+        : seasonScope
+          ? `单季匹配 · Season ${override.season || release.season || "?"} · ${editedTargetCount} 个文件`
+          : versionScope
+            ? `单版本匹配 · ${editedTargetCount} 个文件`
+            : "单文件匹配";
     $("#match-season").value = override.season || release.season || "";
     $("#match-episode").value = override.episode || release.episode || "";
-    $("#match-season").closest(".field").classList.toggle("hidden", showScope);
-    $("#match-episode").closest(".field").classList.toggle("hidden", showScope || seasonScope || versionScope);
+    $("#match-season").closest(".field").classList.toggle("hidden", showScope || organizeScope);
+    $("#match-episode").closest(".field").classList.toggle("hidden", showScope || seasonScope || versionScope || organizeScope);
     $("#match-title-override").value = override.title || "";
-    // 整剧/整季只应用 TMDB/标题/年份/季集；技术字段按版本子组或单文件补全，
-    // 避免把某一版本的片源/HDR/帧率套到其它版本。
-    const identityOnly = showScope || seasonScope;
+    for (const id of ["match-id-search", "match-query-search", "match-identity-fields"]) {
+      $("#" + id).classList.toggle("hidden", organizeScope);
+    }
     const manualBox = $("#match-manual-fields");
-    if (manualBox) manualBox.classList.toggle("hidden", identityOnly);
-    fillManualFields(identityOnly ? {} : (override.manual || {}), item);
+    manualBox.classList.remove("hidden");
+    $("#match-manual-title").textContent = organizeScope ? "整理必要字段" : "手动补全必要字段";
+    $("#match-manual-hint").textContent = organizeScope
+      ? "保持当前 TMDB 匹配；仅应用本次修改的字段"
+      : (showScope || seasonScope)
+        ? "仅应用本次修改的字段，其他版本字段保持原值"
+        : "留空使用自动识别";
+    fillManualFields(override.manual || {}, item);
     $("#match-results").innerHTML = "";
-    $("#match-selected").classList.add("hidden");
+    $("#match-results").classList.toggle("hidden", organizeScope);
+    const selected = $("#match-selected");
+    selected.classList.toggle("hidden", !organizeScope);
+    selected.innerHTML = organizeScope
+      ? `当前匹配：<strong>${esc(override.title || match.title || release.title || "未匹配")}</strong>（${match.year || override.year || release.year || "年份未知"}${match.tmdb_id || override.tmdb_id ? ` · TMDB ${match.tmdb_id || override.tmdb_id}` : ""}，仅修改整理字段）`
+      : "";
+    $("#btn-match-clear").classList.toggle("hidden", organizeScope);
+    $("#btn-match-save").textContent = organizeScope ? "生成整理预览" : "使用此匹配";
     $("#match-modal").showModal();
+    if (organizeScope) return;
     if (state.status && state.status.settings.tmdb_configured) searchMatch();
     else $("#match-results").innerHTML = `<div class="hint">未配置 TMDB Token，可以在设置里填写，或直接手动覆盖标题与季集。</div>`;
   }
@@ -2403,6 +2597,20 @@
     }
   }
 
+  // A whole show can contain hundreds of files. Refresh names with a small
+  // bounded pool instead of issuing every /api/propose request at once.
+  async function refreshProposedBatch(targets) {
+    const paths = Array.from(new Set(targets || []));
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(6, paths.length) }, async () => {
+      while (cursor < paths.length) {
+        const path = paths[cursor++];
+        await refreshProposed(itemAt(path));
+      }
+    });
+    await Promise.all(workers);
+  }
+
   async function reprobePaths(paths) {
     const unique = Array.from(new Set(paths || []));
     if (!unique.length) return toast("没有需要重新探测的文件");
@@ -2416,7 +2624,7 @@
     try {
       for (let index = 0; index < unique.length; index += 1) {
         const path = unique[index];
-        const row = state.items.find((entry) => entry.path === path);
+        const row = itemAt(path);
         if (!row) {
           failures.push({ name: basename(path), error: "文件已不在当前结果中" });
           continue;
@@ -2465,7 +2673,7 @@
   }
 
   async function queueConfirmedGroup(paths, defer = false) {
-    const first = state.items.find((row) => row.path === paths[0]);
+    const first = itemAt(paths[0]);
     if (!first) return "noop";
     const task = state.scanTasks.find((entry) =>
       entry.path === first.rootPath && ["queued", "running"].includes(entry.status));
@@ -2477,7 +2685,7 @@
       dirGroups.get(dir).push(path);
     }
     const items = paths.map((path) => {
-      const row = state.items.find((entry) => entry.path === path) || {};
+      const row = itemAt(path) || {};
       const override = state.overrides.get(path) || {};
       const match = row.match || {};
       return {
@@ -2499,7 +2707,7 @@
         state.autoStates[dir] = { status, total: dirPaths.length };
       }
       paths.forEach((path) => {
-        const row = state.items.find((entry) => entry.path === path);
+        const row = itemAt(path);
         if (row) row.autoStatus = status;
       });
       renderItems();
@@ -2570,7 +2778,7 @@
             };
           }
           paths.forEach((path) => {
-            const row = state.items.find((entry) => entry.path === path);
+            const row = itemAt(path);
             if (row) row.autoStatus = "organizing";
           });
           renderItems();
@@ -2601,7 +2809,7 @@
       renamed.forEach((path) => {
         deleteOverride(path);
         state.appliedPaths.add(path);
-        const row = state.items.find((item) => item.path === path);
+        const row = itemAt(path);
         if (row) {
           row.organized = true;
           row.autoStatus = "done";
@@ -2628,23 +2836,33 @@
     const path = state.matchPath;
     if (!path) return;
     const editedTargets = state.matchGroupPaths ? [...state.matchGroupPaths] : [path];
-    const item = state.items.find((row) => row.path === path);
+    const item = itemAt(path);
     const season = $("#match-season").value;
     const episode = $("#match-episode").value;
     const titleOverride = $("#match-title-override").value.trim();
     const type = $("#match-type").value;
     const year = $("#match-year").value;
-    // 整剧/整季为身份-only 作用域，不携带技术字段手动补全（多版本安全）。
-    const identityOnly = state.matchScope === "show" || state.matchScope === "season";
-    const manual = identityOnly ? {} : readManualFields();
+    const manualEdits = readManualFieldEdits();
     const deferGroup = state.matchScope !== "file";
     const scope = state.matchScope || (editedTargets.length > 1 ? "show" : "file");
     const immediateGroupKey = dirname(editedTargets[0]);
     state.matchGroupPaths = null;
     state.matchScope = "file";
     $("#match-modal").close();
-    if (state.selected.size === 0) {
-      for (const target of editedTargets) state.selected.add(target);
+    if (scope === "organize") {
+      // 整理本组只合并技术字段改动，TMDB ID、标题、年份和季集保持原样。
+      for (const target of editedTargets) {
+        const existing = state.overrides.get(target) || {};
+        setOverride(target, {
+          ...existing,
+          manual: mergeManualEdits(existing.manual, manualEdits),
+        }, false);
+      }
+      persistOverrides();
+      await refreshProposedBatch(editedTargets);
+      const groupItems = editedTargets.map((target) => itemAt(target)).filter(Boolean);
+      await previewGroupPlan(groupItems);
+      return;
     }
     const preDirs = new Map();
     for (const target of editedTargets) {
@@ -2655,7 +2873,7 @@
       state.autoStates[dir] = { status: "queued", total: count };
     }
     editedTargets.forEach((target) => {
-      const row = state.items.find((entry) => entry.path === target);
+      const row = itemAt(target);
       if (row) row.autoStatus = "queued";
     });
     renderItems();
@@ -2677,12 +2895,13 @@
       const showScope = scope === "show";
       const versionScope = scope === "version";
       for (const target of targets) {
-        const row = state.items.find((entry) => entry.path === target);
+        const row = itemAt(target);
         const existing = state.overrides.get(target) || {};
         setOverride(target, {
           ...existing,
           tmdb_id: candidate.tmdb_id,
           media_type: candidate.media_type,
+          source_title: (row && row.release && row.release.title) || existing.source_title || undefined,
           title: titleOverride || undefined,
           year: candidate.year || (year ? Number(year) : undefined),
           season: seasonScope
@@ -2691,16 +2910,17 @@
           episode: showScope || seasonScope || versionScope
             ? existing.episode
             : (episode === "" ? undefined : Number(episode)),
-          manual: identityOnly ? (existing.manual || {}) : manual,
-        });
+          manual: mergeManualEdits(existing.manual, manualEdits),
+        }, false);
         if (row) {
           row.match = { ...candidate, title: titleOverride || candidate.title, score: 1 };
           row.match_error = "";
         }
       }
-      await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
+      persistOverrides();
+      await refreshProposedBatch(targets);
     } else {
-      const hasEdits = titleOverride || season !== "" || episode !== "" || year !== "" || Object.keys(manual).length;
+      const hasEdits = titleOverride || season !== "" || episode !== "" || year !== "" || Object.keys(manualEdits).length;
       const targets = editedTargets;
       const seasonScope = scope === "season";
       const showScope = scope === "show";
@@ -2719,14 +2939,15 @@
             episode: showScope || seasonScope || versionScope
               ? existing.episode
               : (episode === "" ? undefined : Number(episode)),
-            manual: identityOnly ? (existing.manual || {}) : manual,
-          });
+            manual: mergeManualEdits(existing.manual, manualEdits),
+          }, false);
         }
-      } else if (!identityOnly) {
+        persistOverrides();
+      } else if (scope !== "show" && scope !== "season") {
         targets.forEach((target) => deleteOverride(target));
       }
-      // 身份-only 作用域无编辑时保留各文件已有 override（含版本子组补全）。
-      await Promise.all(targets.map((target) => refreshProposed(state.items.find((entry) => entry.path === target))));
+      // 整剧/整季无编辑时保留各文件已有 override（含版本子组补全）。
+      await refreshProposedBatch(targets);
     }
     queueResult = await queueConfirmedGroup(editedTargets, deferGroup);
     renderItems();
@@ -2737,7 +2958,7 @@
   // ------------------------------------------------------------------ plan
   function planItemsFor(paths) {
     return paths.map((path) => {
-      const item = state.items.find((row) => row.path === path) || {};
+      const item = itemAt(path) || {};
       const release = item.release || {};
       const match = item.match || {};
       const override = state.overrides.get(path) || {};
@@ -2758,7 +2979,7 @@
   function selectedGroups(paths) {
     const groups = new Map();
     for (const path of paths) {
-      const item = state.items.find((row) => row.path === path);
+      const item = itemAt(path);
       if (!item) continue;
       const match = item.match || {};
       const key = match.tmdb_id ? `tmdb:${match.tmdb_id}|${item.rootPath || ""}` : `dir:${dirname(item.path)}`;
@@ -2849,7 +3070,7 @@
   }
 
   async function buildPlan() {
-    const itemFor = (path) => state.items.find((item) => item.path === path) || {};
+    const itemFor = (path) => itemAt(path) || {};
     const paths = Array.from(state.selected).filter((path) => {
       const row = itemFor(path);
       return row.path && !itemOrganized(row);
@@ -3014,7 +3235,7 @@
             renamed.forEach((path) => {
               deleteOverride(path);
               state.appliedPaths.add(path);
-              const row = state.items.find((item) => item.path === path);
+              const row = itemAt(path);
               if (row) {
                 row.organized = true;
                 row.autoStatus = "done";
@@ -3082,7 +3303,7 @@
 
   // ------------------------------------------------------------------ media
   async function openMedia(path) {
-    const item = state.items.find((row) => row.path === path);
+    const item = itemAt(path);
     const modal = $("#media-modal");
     $("#media-title").textContent = basename(path);
     $("#media-body").innerHTML = `<div class="empty">正在读取媒体信息…</div>`;
@@ -3137,23 +3358,43 @@
     return release.source || "";
   }
 
-  // 版本签名：同一季集下不同 release（片源/HDR/帧率/分辨率等）视为独立版本。
-  // 只用文件自身的解析/探测值，不含手动 override，保证版本划分稳定。
+  // Keep this fingerprint aligned with naming.version_signature(). The backend
+  // uses filename-parsed hints (not probe results or manual overrides) when it
+  // creates per-version season folders, so the UI must nest files the same way.
   function versionKey(item) {
     const release = (item && item.release) || {};
-    const video = ((item && item.media) || {}).video || {};
-    const hdr = video.hdr || {};
-    const audios = ((item && item.media) || {}).audios || [];
-    const best = audios[((item && item.media) || {}).best_audio_index] || audios[0] || {};
     return [
-      sourceLabel(release),
-      video.resolution || "",
-      video.codec_short || video.codec || "",
-      hdr.display || hdr.label || "",
-      video.bit_depth ? `${video.bit_depth}bit` : "",
-      fpsTag(video.fps_text || video.fps),
-      best.label || "",
+      release.source || "",
+      release.resolution_hint || "",
+      release.video_codec_hint || "",
+      (release.hdr_hints || []).join(","),
+      release.fps_hint || "",
     ].join("|");
+  }
+
+  function versionGroups(items) {
+    const versions = new Map();
+    for (const item of items || []) {
+      const key = versionKey(item);
+      if (!versions.has(key)) versions.set(key, []);
+      versions.get(key).push(item);
+    }
+    return versions;
+  }
+
+  function versionSummary(group) {
+    const seasons = new Map();
+    for (const item of group || []) {
+      const season = effectiveSeason(item);
+      if (!seasons.has(season)) seasons.set(season, new Set());
+      seasons.get(season).add(versionKey(item));
+    }
+    return new Map(Array.from(seasons.entries(), ([season, keys]) => [season, keys.size]));
+  }
+
+  function seasonVersionItems(group, season, vkey = null) {
+    return (group || []).filter((item) =>
+      effectiveSeason(item) === season && (vkey == null || versionKey(item) === vkey));
   }
 
   // 片源徽标/展示的有效值：手动选择 > 文件名解析 > 新文件名（已整理条目
@@ -3183,7 +3424,7 @@
     const hasVividTrack = (media.audios || []).some((audio) => audio.audio_vivid);
     const rawMedia = { ...media, release: release || null, source: sourceLabel(release), remux: !!(release && release.remux) };
     delete rawMedia.subtitles;
-    const rowForPath = state.items.find((row) => row.path === path);
+    const rowForPath = itemAt(path);
     const mediaSrc = rowForPath ? effectiveSource(rowForPath) : sourceLabel(release);
     const badges = [];
     if (video.resolution) badges.push(`<span class="badge res">${esc(video.resolution)}</span>`);
@@ -3600,6 +3841,7 @@
           password: $("#cd2-password").value,
         },
       });
+      state.cd2Verified = !!data.ok;
       toast(data.ok
         ? (data.auth === "username_password" ? "CD2 用户名/密码验证成功" : "CD2 地址可达")
         : "CD2 返回异常");
@@ -3901,6 +4143,15 @@
   }
 
   function bindStatic() {
+    $("#dash-active-list").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-dash-pause]");
+      if (!button) return;
+      const paused = button.dataset.paused === "1";
+      button.disabled = true;
+      api(`/api/jobs/${button.dataset.dashPause}/${paused ? "resume" : "pause"}`, { method: "POST", body: {} })
+        .then(() => { toast(paused ? "任务已继续" : "任务已暂停"); loadDashboardActive(); })
+        .catch((error) => { button.disabled = false; toast(error.message, true); });
+    });
     document.addEventListener("click", (event) => {
       const goto = event.target.closest("[data-goto]");
       if (goto) {
@@ -3958,7 +4209,7 @@
     $("#btn-match-clear").addEventListener("click", () => {
       if (state.matchPath) {
         deleteOverride(state.matchPath);
-        const item = state.items.find((row) => row.path === state.matchPath);
+        const item = itemAt(state.matchPath);
         if (item) item.match = null;
         $("#match-modal").close();
         renderItems();
@@ -4063,8 +4314,8 @@
       if (!tasks.length) return;
       state.scanTasks = tasks;
       state.items = items;
+      rebuildItemIndexes();
       state.autoStates = autoStates;
-      pruneOverrides(items);
       state.scanRunning = tasks.some((task) => ["queued", "running"].includes(task.status));
       saveScanConfig();
       renderStatus();
@@ -4120,6 +4371,8 @@
     trigger.className = "custom-select-trigger";
     trigger.setAttribute("aria-haspopup", "listbox");
     trigger.setAttribute("aria-expanded", "false");
+    const accessibleLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector("span")?.textContent?.trim();
+    if (accessibleLabel) trigger.setAttribute("aria-label", accessibleLabel);
     trigger.innerHTML = '<span class="custom-select-value"></span><svg class="custom-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 
     const menu = document.createElement("div");
@@ -4276,14 +4529,37 @@
     window.addEventListener("resize", closeCustomSelect);
   }
 
+  function initAccessibility() {
+    $$("dialog").forEach((dialog, index) => {
+      const heading = dialog.querySelector("h2");
+      if (heading) {
+        if (!heading.id) heading.id = `dialog-title-${index}`;
+        dialog.setAttribute("aria-labelledby", heading.id);
+      }
+      let returnFocus = null;
+      const showModal = dialog.showModal.bind(dialog);
+      dialog.showModal = () => {
+        returnFocus = document.activeElement;
+        showModal();
+      };
+      dialog.addEventListener("close", () => {
+        if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === "function") {
+          returnFocus.focus({ preventScroll: true });
+        }
+        returnFocus = null;
+      });
+    });
+  }
+
   async function init() {
+    initAccessibility();
     initCustomSelects();
     loadScanConfig();
     loadOverrides();
     bindStatic();
     bindScan();
     try {
-      await Promise.all([loadStatus(), loadSettings()]);
+      await Promise.all([loadStatus(), loadSettings(), syncOverrides()]);
     } catch (error) {
       toast(error.message, true);
     }

@@ -1059,6 +1059,49 @@ def _cleanup_remote_dirs(source_dirs: list[str], settings: Settings, auth: dict)
     return removed
 
 
+class _JournalResults(list):
+    def __init__(self, journal: "_BatchJournal") -> None:
+        super().__init__()
+        self.journal = journal
+
+    def append(self, entry: dict) -> None:
+        seq = entry.pop("_journal_seq", None)
+        super().append(entry)
+        if seq is not None:
+            self.journal.record(seq, entry)
+
+
+class _BatchJournal:
+    def __init__(self, db: Database, batch_id: str, ops: list[dict], dry_run: bool) -> None:
+        self.db = db
+        self.batch_id = batch_id
+        self.enabled = not dry_run and bool(ops)
+        self.results = _JournalResults(self)
+        if not self.enabled:
+            return
+        db.create_batch(
+            batch_id, dry_run=False, status="running", summary={"total": len(ops)}
+        )
+        db.add_operations(batch_id, [
+            {**op, "seq": index, "status": "queued", "reason": ""}
+            for index, op in enumerate(ops)
+        ])
+
+    def pending(self, seq: int, op: dict) -> None:
+        if self.enabled:
+            self.db.add_operations(self.batch_id, [
+                {**op, "seq": seq, "status": "pending", "reason": ""}
+            ])
+
+    def record(self, seq: int, entry: dict) -> None:
+        if self.enabled:
+            self.db.add_operations(self.batch_id, [{**entry, "seq": seq}])
+
+    def finish(self, summary: dict) -> None:
+        if self.enabled:
+            self.db.finish_batch(self.batch_id, status="done", summary=summary)
+
+
 def apply_plan(
     plan: dict,
     db: Database,
@@ -1090,13 +1133,15 @@ def apply_plan(
     def _policy_for(op: dict) -> str:
         return str(policies.get(op.get("source", "")) or "").lower()
 
-    results: list[dict] = []
     batch_id = uuid.uuid4().hex
+    journal = _BatchJournal(db, batch_id, ops, dry_run)
+    results = journal.results
     with _APPLY_LOCK:
         for index, op in enumerate(ops):
+            journal.pending(index, op)
             if progress is not None:
                 progress(index + 1, total_ops, op.get("source", ""))
-            entry = dict(op)
+            entry = {**op, "_journal_seq": index}
             policy = _policy_for(op)
             conflict_action = policy in ("overwrite", "rename") and op.get("kind") == "file"
             if op.get("status") != "ok" and not (
@@ -1211,30 +1256,10 @@ def apply_plan(
         "missing": sum(1 for r in results if r.get("result") == "missing"),
     }
 
-    batch_created = False
-    if not dry_run and actual:
-        db.create_batch(batch_id, dry_run=False, summary=summary)
-        batch_created = True
-        db.add_operations(
-            batch_id,
-            [
-                {
-                    "kind": r.get("kind", "file"),
-                    "source": r.get("source", ""),
-                    "target": r.get("target", ""),
-                    "status": r.get("result", ""),
-                    "reason": r.get("error", ""),
-                    "size": r.get("size", 0),
-                    "created_dirs": r.get("created_dirs", []),
-                }
-                for r in results
-                if r.get("result") in ("renamed", "error", "skipped", "conflict", "missing")
-            ],
-        )
-
+    journal.finish(summary)
     return {
         "plan_id": plan["id"],
-        "batch_id": batch_id if batch_created else "",
+        "batch_id": batch_id if journal.enabled else "",
         "dry_run": dry_run,
         "results": results,
         "summary": summary,
@@ -1255,17 +1280,19 @@ def _apply_plan_cd2(
         "token": settings.data.get("cd2_token", ""),
     }
     policies = conflict_policies or {}
-    results: list[dict] = []
     batch_id = uuid.uuid4().hex
+    journal = _BatchJournal(db, batch_id, ops, dry_run)
+    results = journal.results
     total_ops = len(ops)
     # Directories already confirmed to exist (or just created) within this
     # batch: skips one find_file RPC per file for shared season folders.
     known_dirs: set[str] = set()
     with _APPLY_LOCK:
         for index, op in enumerate(ops):
+            journal.pending(index, op)
             if progress is not None:
                 progress(index + 1, total_ops, op.get("source", ""))
-            entry = dict(op)
+            entry = {**op, "_journal_seq": index}
             policy = str(policies.get(op.get("source", "")) or "").lower()
             conflict_action = (
                 op.get("status") == "conflict" and op.get("kind") == "file"
@@ -1351,25 +1378,86 @@ def _apply_plan_cd2(
         "conflict": sum(1 for r in results if r.get("result") == "conflict"),
         "missing": sum(1 for r in results if r.get("result") == "missing"),
     }
-    batch_created = False
-    if not dry_run and actual:
-        db.create_batch(batch_id, dry_run=False, summary=summary)
-        batch_created = True
-        db.add_operations(batch_id, [
-            {
-                "kind": r.get("kind", "file"), "source": r.get("source", ""),
-                "target": r.get("target", ""), "status": r.get("result", ""),
-                "reason": r.get("error", ""), "size": r.get("size", 0),
-                "created_dirs": r.get("created_dirs", []),
-            }
-            for r in results
-            if r.get("result") in ("renamed", "error", "skipped", "conflict", "missing")
-        ])
+    journal.finish(summary)
     return {
-        "plan_id": plan["id"], "batch_id": batch_id if batch_created else "",
+        "plan_id": plan["id"], "batch_id": batch_id if journal.enabled else "",
         "dry_run": dry_run, "results": results, "summary": summary,
         "cleaned_dirs": cleaned_dirs,
     }
+
+
+def recover_interrupted_batches(db: Database, settings: Settings | None = None) -> dict:
+    stats = {"batches": 0, "renamed": 0, "interrupted": 0}
+    auth = {
+        "username": settings.data.get("cd2_username", "") if settings else "",
+        "password": settings.data.get("cd2_password", "") if settings else "",
+        "token": settings.data.get("cd2_token", "") if settings else "",
+    }
+    url = settings.data.get("cd2_url") or "" if settings else ""
+    for batch_id in db.running_batches():
+        batch = db.get_batch(batch_id)
+        if not batch:
+            continue
+        stats["batches"] += 1
+        changed = False
+        for op in batch.get("operations") or []:
+            status = op.get("status")
+            if status == "queued":
+                db.update_operation_status(op["id"], "interrupted", "服务中断时尚未执行")
+                op["status"] = "interrupted"
+                changed = True
+                continue
+            if status != "pending":
+                continue
+            source, target = op.get("source", ""), op.get("target", "")
+            try:
+                if op.get("backend") == "cd2":
+                    if settings is None:
+                        continue
+                    source_exists = bool(find_file(url, source, **auth))
+                    target_exists = bool(find_file(url, target, **auth))
+                else:
+                    source_exists = os.path.lexists(source)
+                    target_exists = os.path.lexists(target)
+            except Exception:
+                log.warning("cannot reconcile interrupted operation %s", op.get("id"), exc_info=True)
+                continue
+            if target_exists and not source_exists:
+                db.update_operation_status(op["id"], "renamed", "重启对账确认已执行")
+                op["status"] = "renamed"
+                stats["renamed"] += 1
+            else:
+                if source_exists and target_exists:
+                    reason = "源和目标同时存在，请人工核对"
+                elif source_exists:
+                    reason = "源文件仍在，操作未确认执行"
+                else:
+                    reason = "源和目标均不存在，请人工核对"
+                db.update_operation_status(op["id"], "interrupted", reason)
+                op["status"] = "interrupted"
+            changed = True
+        operations = batch.get("operations") or []
+        interrupted = sum(
+            1 for op in operations
+            if op.get("status") in ("pending", "queued", "interrupted")
+        )
+        summary = {
+            "total": len(operations),
+            "renamed": sum(1 for op in operations if op.get("status") == "renamed"),
+            "error": sum(1 for op in operations if op.get("status") == "error"),
+            "skipped": sum(1 for op in operations if op.get("status") == "skipped"),
+            "interrupted": interrupted,
+        }
+        db.finish_batch(
+            batch_id, status="interrupted" if interrupted else "done", summary=summary
+        )
+        stats["interrupted"] += interrupted
+        if changed:
+            log.info(
+                "recovered batch %s: renamed=%d interrupted=%d",
+                batch_id, summary["renamed"], interrupted,
+            )
+    return stats
 
 
 def undo_batch(batch_id: str, db: Database, settings: Settings | None = None) -> dict:

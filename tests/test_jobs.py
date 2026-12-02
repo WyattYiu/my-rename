@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from app.db import Database
 from app.jobs import JobManager
@@ -21,6 +22,37 @@ def test_scan_submit_respects_limit(tmp_path):
     assert second is None
 
     gate.set()
+    manager.executor.shutdown(wait=True)
+    db.close()
+
+
+def test_waiting_job_automatically_starts_after_active_job(tmp_path):
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    manager = JobManager(db, max_workers=2)
+    gate = threading.Event()
+    calls = []
+
+    def first(progress, cancel):
+        calls.append("first")
+        gate.wait(5)
+
+    def second(progress, cancel):
+        calls.append("second")
+
+    one = manager.submit("scan", first, limit=1, queue=True)
+    two = manager.submit("scan", second, limit=1, queue=True)
+    assert two.status == "queued" and two.queue_position == 1
+    assert manager.pause_all(True) == 2
+    assert one.paused and two.paused
+    assert manager.pause_all(False) == 2
+    gate.set()
+    for _ in range(200):
+        if two.status == "done":
+            break
+        time.sleep(0.01)
+    assert calls == ["first", "second"]
+    assert two.status == "done"
     manager.executor.shutdown(wait=True)
     db.close()
 
@@ -68,3 +100,59 @@ def test_clear_scan_root_drops_jobs_and_probe_cache(tmp_path):
     assert db.delete_probe_cache_prefix("/cloud/movie") == 2
     assert db.probe_cache_count() == 1
     db.close()
+
+
+def test_partial_paging_versioned_states_and_terminal_eviction(tmp_path):
+    from app.jobs import VersionedDict
+
+    db = Database(str(tmp_path / "db.sqlite"))
+    db.init()
+    manager = JobManager(db, max_workers=1, terminal_ttl=10)
+
+    start = threading.Event()
+    holder = {}
+
+    def run(progress, cancel):
+        start.wait(2)
+        job = holder["job"]
+        job.partial.extend({"path": f"/{index}.mkv"} for index in range(1200))
+        job.auto_states = VersionedDict()
+        job.auto_states["/a"] = {"status": "probing"}
+        job.auto_states["/b"] = {"status": "probing"}
+        first_revision = job.auto_states.revision
+        job.auto_states["/a"] = {"status": "done"}
+        assert job.auto_states.changes_since(first_revision) == {"/a": {"status": "done"}}
+        return {"items": job.partial}
+
+    job = manager.submit("scan", run)
+    holder["job"] = job
+    start.set()
+    for _ in range(100):
+        if job.status == "done":
+            break
+        time.sleep(0.01)
+    assert job.status == "done"
+    page, total = manager.partial_page(job.id, since=500)
+    assert len(page) == 500 and total == 1200
+    manager.executor.shutdown(wait=True)
+    db.upsert_job(job.id, kind="scan", status="done", result=job.result, created_at=job.created_at)
+    job.updated_at = time.time() - 20
+    assert manager.get(job.id)["status"] == "done"
+    assert job.id not in manager.jobs
+    assert len(manager.result(job.id)["items"]) == 1200
+    db.close()
+
+
+def test_auto_organize_requires_trusted_match_and_bounded_group():
+    from app.main import AUTO_ORGANIZE_MAX_FILES, auto_group_review_reason
+    from app.models import ScanItem, TMDBMatch
+
+    low = ScanItem(path="/show/e01.mkv", match=TMDBMatch(tmdb_id=1, auto=False))
+    assert "低置信度" in auto_group_review_reason([low], {})
+    assert auto_group_review_reason([low], {low.path: {"tmdb_id": 1}}) == ""
+    low.match.auto = True
+    assert auto_group_review_reason([low], {}) == ""
+    unmatched = ScanItem(path="/show/e02.mkv")
+    assert "未匹配" in auto_group_review_reason([unmatched], {})
+    many = [ScanItem(path=f"/show/{index}.mkv") for index in range(AUTO_ORGANIZE_MAX_FILES + 1)]
+    assert "上限" in auto_group_review_reason(many, {})

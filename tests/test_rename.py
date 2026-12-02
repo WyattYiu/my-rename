@@ -6,7 +6,9 @@ import pytest
 
 from app.config import Settings
 from app.db import Database
-from app.renamer import PlanError, apply_plan, build_plan, undo_batch
+from app.renamer import (
+    PlanError, apply_plan, build_plan, recover_interrupted_batches, undo_batch,
+)
 from app.tmdb import TMDBClient
 
 
@@ -227,3 +229,39 @@ def test_batch_cannot_be_undone_twice(env):
     undo_batch(result["batch_id"], db)
     with pytest.raises(PlanError):
         undo_batch(result["batch_id"], db)
+
+
+def test_interrupted_apply_is_reconciled_and_undoable(env, monkeypatch):
+    root, settings, db = env
+    source = _make_file(root, "Movie.2023.1080p.mkv")
+    plan = build_plan(
+        [{"path": str(source), "title": "Recovered", "year": 2023, "media_type": "movie"}],
+        settings, db, FakeProbe(), TMDBClient(""),
+    )
+    target = Path(plan["ops"][0]["target"])
+    from app import renamer
+    original_rename = renamer._rename
+
+    def crash_after_rename(source_path, target_path):
+        batch_id = db.running_batches()[0]
+        operation = db.get_batch(batch_id)["operations"][0]
+        assert operation["status"] == "pending"
+        original_rename(source_path, target_path)
+        raise RuntimeError("simulated process interruption")
+
+    monkeypatch.setattr(renamer, "_rename", crash_after_rename)
+    with pytest.raises(RuntimeError, match="simulated"):
+        apply_plan(plan, db, dry_run=False, confirm=True)
+
+    assert target.exists() and not source.exists()
+    assert db.list_batches()[0]["status"] == "running"
+    recovery = recover_interrupted_batches(db)
+    assert recovery["renamed"] == 1
+    batch = db.list_batches()[0]
+    assert batch["status"] == "done"
+    assert batch["summary"]["renamed"] == 1
+
+    monkeypatch.setattr(renamer, "_rename", original_rename)
+    undone = undo_batch(batch["id"], db)
+    assert undone["summary"]["restored"] == 1
+    assert source.exists() and not target.exists()

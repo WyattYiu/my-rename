@@ -394,3 +394,25 @@ def test_alias_rescore_no_match_keeps_candidates():
     match, candidates = client.match(parsed, threshold=0.55)
     assert match is None
     assert len(candidates) == 1
+
+
+def test_remembered_alias_is_used_before_search(tmp_path):
+    from app.db import Database
+    from app.models import ParsedRelease, TMDBMatch
+
+    db = Database(str(tmp_path / "rules.sqlite"))
+    db.init()
+    db.replace_overrides({"/library/My.Show.S01E01.mkv": {
+        "source_title": "My Show", "year": 2020, "media_type": "tv", "tmdb_id": 100,
+    }})
+    client = TMDBClient("token", db=db)
+    client.search = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected search"))
+    client.lookup = lambda tmdb_id, media_type: TMDBMatch(
+        tmdb_id=tmdb_id, media_type=media_type, title="My Show", year=2020,
+    )
+    match, candidates = client.match(ParsedRelease(
+        title="My.Show", year=2020, media_type="tv", season=1, episode=1,
+    ))
+    assert match is not None and match.auto and match.score == 1.0
+    assert match.tmdb_id == 100 and candidates == [match]
+    db.close()

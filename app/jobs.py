@@ -21,6 +21,31 @@ class JobCancelled(RuntimeError):
     pass
 
 
+class VersionedDict(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        self.revision = 0
+        self.versions: dict[str, int] = {}
+        super().__init__(*args, **kwargs)
+
+    def __setitem__(self, key, value) -> None:
+        self.revision += 1
+        self.versions[str(key)] = self.revision
+        super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs) -> None:
+        values = dict(*args, **kwargs)
+        for key, value in values.items():
+            self[key] = value
+
+    def changes_since(self, revision: int = 0) -> dict:
+        if revision <= 0:
+            return dict(self)
+        return {
+            key: value for key, value in self.items()
+            if self.versions.get(str(key), 0) > revision
+        }
+
+
 @dataclass
 class Job:
     id: str
@@ -42,16 +67,26 @@ class Job:
 
     def __post_init__(self):
         self.pause_event.set()
-    auto_states: dict = field(default_factory=dict)
-    item_states: dict = field(default_factory=dict)
+    auto_states: dict = field(default_factory=VersionedDict)
+    item_states: dict = field(default_factory=VersionedDict)
+    item_issues: dict = field(default_factory=VersionedDict)
     scan_stage: str = ""
     current_file: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    started_at: float = 0.0
+    queue_position: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
     _last_persist: float = 0.0
 
     def public(self, include_result: bool = False) -> dict:
+        elapsed = max(0.0, time.time() - self.started_at) if self.started_at else 0.0
+        rate = self.done / elapsed if elapsed > 0 and self.done > 0 else 0.0
+        eta = max(0, int((self.total - self.done) / rate)) if rate and self.total > self.done else None
+        phase_counts: dict[str, int] = {}
+        for value in self.auto_states.values():
+            status = str((value or {}).get("status") or "unknown")
+            phase_counts[status] = phase_counts.get(status, 0) + 1
         data = {
             "id": self.id,
             "kind": self.kind,
@@ -69,6 +104,11 @@ class Job:
             "paused": self.paused,
             "alert": self.alert,
             "current_file": self.current_file,
+            "scan_stage": self.scan_stage,
+            "started_at": self.started_at or None,
+            "eta_seconds": eta,
+            "queue_position": self.queue_position,
+            "phase_counts": phase_counts,
         }
         if include_result and self.status in ("done", "cancelled", "error"):
             data["result"] = self.result
@@ -76,11 +116,24 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, db: Database, max_workers: int = 2) -> None:
+    def __init__(self, db: Database, max_workers: int = 2, terminal_ttl: float = 900) -> None:
         self.db = db
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="job")
         self.jobs: dict[str, Job] = {}
         self.lock = threading.RLock()
+        self.terminal_ttl = float(terminal_ttl)
+        self.waiting: dict[str, tuple[Callable, int | None]] = {}
+        self.scheduled: set[str] = set()
+        self.stopping = False
+
+    def _evict_terminal_locked(self) -> None:
+        cutoff = time.time() - self.terminal_ttl
+        expired = [
+            job_id for job_id, job in self.jobs.items()
+            if job.status in ("done", "cancelled", "error") and job.updated_at < cutoff
+        ]
+        for job_id in expired:
+            self.jobs.pop(job_id, None)
 
     def submit(
         self,
@@ -88,27 +141,54 @@ class JobManager:
         fn: Callable[[Callable, threading.Event], Any],
         *,
         limit: int | None = None,
+        queue: bool = False,
     ) -> Job | None:
-        """Start a job; return None when the kind already reached *limit*.
-
-        The check and the registration happen under the same lock, so two
-        simultaneous scan requests cannot exceed the configured limit.
-        """
         job = Job(id=uuid.uuid4().hex, kind=kind)
         with self.lock:
-            if limit is not None:
-                active = sum(
-                    1 for item in self.jobs.values()
-                    if item.kind == kind and item.status in ("queued", "running")
-                )
-                if active >= limit:
-                    return None
+            if self.stopping:
+                raise RuntimeError("任务管理器正在停止")
+            active = sum(
+                1 for item in self.jobs.values()
+                if item.id in self.scheduled and item.kind == kind
+                and item.status in ("queued", "running")
+            )
+            if limit is not None and active >= limit and not queue:
+                return None
+            job.message = "等待空闲执行槽位" if limit is not None and active >= limit else "等待调度"
             self.jobs[job.id] = job
+            self.waiting[job.id] = (fn, limit)
         self.db.upsert_job(
-            job.id, kind=kind, status="queued", created_at=job.created_at, updated_at=job.updated_at
+            job.id, kind=kind, status="queued", message=job.message,
+            created_at=job.created_at, updated_at=job.updated_at,
         )
-        self.executor.submit(self._run, job, fn)
+        with self.lock:
+            self._schedule_locked(kind)
         return job
+
+    def _schedule_locked(self, kind: str) -> None:
+        if self.stopping:
+            return
+        for job_id, (fn, limit) in list(self.waiting.items()):
+            job = self.jobs.get(job_id)
+            if job is None or job.kind != kind:
+                continue
+            active = sum(
+                1 for item in self.jobs.values()
+                if item.id in self.scheduled and item.kind == kind
+                and item.status in ("queued", "running")
+            )
+            if limit is not None and active >= limit:
+                continue
+            self.waiting.pop(job_id, None)
+            self.scheduled.add(job_id)
+            job.message = "等待执行"
+            self.executor.submit(self._run, job, fn)
+        waiting_ids = [
+            job_id for job_id, job in self.jobs.items() if job_id in self.waiting
+        ]
+        waiting_ids.sort(key=lambda job_id: self.jobs[job_id].created_at)
+        for position, job_id in enumerate(waiting_ids, 1):
+            self.jobs[job_id].queue_position = position
 
     def _persist(self, job: Job, *, force: bool = False, with_result: bool = False) -> None:
         now = time.time()
@@ -152,9 +232,12 @@ class JobManager:
         with self.lock:
             job.status = "running"
             job.message = "任务开始"
+            job.started_at = time.time()
             job.updated_at = time.time()
         self._persist(job, force=True)
         try:
+            if job.cancel_event.is_set():
+                raise JobCancelled()
             result = fn(progress, job.cancel_event)
             add_log("任务完成")
             with self.lock:
@@ -182,6 +265,10 @@ class JobManager:
                 job.message = "失败"
                 job.updated_at = time.time()
             self._persist(job, force=True, with_result=True)
+        finally:
+            with self.lock:
+                self.scheduled.discard(job.id)
+                self._schedule_locked(job.kind)
 
     def partial(self, job_id: str) -> list[dict] | None:
         with self.lock:
@@ -190,8 +277,18 @@ class JobManager:
                 return None
             return list(job.partial)
 
+    def partial_page(self, job_id: str, since: int = 0, limit: int = 500) -> tuple[list[dict], int] | None:
+        with self.lock:
+            self._evict_terminal_locked()
+            job = self.jobs.get(job_id)
+            if job is None:
+                return None
+            total = len(job.partial)
+            return job.partial[since:since + limit], total
+
     def get(self, job_id: str, include_result: bool = False) -> dict | None:
         with self.lock:
+            self._evict_terminal_locked()
             job = self.jobs.get(job_id)
             if job is not None:
                 return job.public(include_result=include_result)
@@ -241,8 +338,48 @@ class JobManager:
             if job is None or job.status not in ("queued", "running"):
                 return False
             job.cancel_event.set()
-            job.message = "正在取消…"
+            job.pause_event.set()
+            if job_id in self.waiting:
+                self.waiting.pop(job_id, None)
+                job.status = "cancelled"
+                job.message = "已取消"
+                job.updated_at = time.time()
+                self._persist(job, force=True)
+                self._schedule_locked(job.kind)
+            else:
+                job.message = "正在取消…"
         return True
+
+    def pause_all(self, paused: bool) -> int:
+        with self.lock:
+            ids = [
+                job.id for job in self.jobs.values()
+                if job.status in ("queued", "running")
+            ]
+        changed = sum(1 for job_id in ids if self.pause(job_id, paused))
+        return changed
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self.lock:
+            self.stopping = True
+            active = [
+                job for job in self.jobs.values()
+                if job.status in ("queued", "running")
+            ]
+            for job in active:
+                job.cancel_event.set()
+                job.pause_event.set()
+                job.message = "服务停止，正在取消…"
+            waiting = list(self.waiting)
+            self.waiting.clear()
+        for job_id in waiting:
+            job = self.jobs.get(job_id)
+            if job is not None:
+                job.status = "cancelled"
+                job.message = "服务停止，等待任务已取消"
+                job.updated_at = time.time()
+                self._persist(job, force=True)
+        self.executor.shutdown(wait=wait, cancel_futures=False)
 
     def clear_scan_root(self, root: str, *, keep_active: bool = True) -> int:
         """Drop terminal scan jobs for *root* from memory and SQLite."""
@@ -259,6 +396,7 @@ class JobManager:
 
     def list(self, limit: int = 20) -> list[dict]:
         with self.lock:
+            self._evict_terminal_locked()
             live = [job.public() for job in self.jobs.values()]
         if not live:
             return self.db.list_jobs(limit)

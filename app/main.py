@@ -25,18 +25,25 @@ from .cd2_monitor import CD2Monitor, test_cd2
 from .cd2_grpc import close_all_channels, download_url, find_file, force_expire_dir_cache, list_subfiles
 from .config import Settings, SettingsError
 from .db import Database
-from .jobs import JobManager, apply_group_override, collect_group_requests, group_override
+from .jobs import (
+    JobManager, VersionedDict, apply_group_override, collect_group_requests,
+    group_override,
+)
 from .naming import parse_release_name
 from .websource import best_web_source
 from .probe import ProbeError, ProbeRunner
 from .probe import ffprobe as ff
 from .probe import mediainfo as mi
-from .renamer import PlanError, PlanStore, apply_plan, build_plan, build_plan_cd2, undo_batch
-from .scanner import scan_cd2, scan_root
+from .renamer import (
+    PlanError, PlanStore, apply_plan, build_plan, build_plan_cd2,
+    recover_interrupted_batches, undo_batch,
+)
+from .scanner import group_key_for_path, scan_cd2, scan_root
 from .template_preview import preview_templates
 from .tmdb import TMDBClient, TMDBError
 
 log = logging.getLogger("my-rename")
+AUTO_ORGANIZE_MAX_FILES = 200
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -115,6 +122,20 @@ def _make_tmdb(settings: Settings, db: Database) -> TMDBClient:
         db=db,
         proxy=str(settings.data.get("proxy_url") or ""),
     )
+
+
+def auto_group_review_reason(group_items: list, overrides: dict[str, dict]) -> str:
+    if len(group_items) > AUTO_ORGANIZE_MAX_FILES:
+        return f"单组 {len(group_items)} 个文件，超过自动整理上限 {AUTO_ORGANIZE_MAX_FILES}"
+    for item in group_items:
+        override = overrides.get(item.path) or {}
+        if override.get("tmdb_id"):
+            continue
+        if item.match is None:
+            return "存在未匹配文件"
+        if not item.match.auto:
+            return "存在未经手动确认的低置信度匹配"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +263,16 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        queued_scans = [
+            (job.get("meta") or {}).get("request")
+            for job in db.list_jobs(100)
+            if job.get("kind") == "scan" and job.get("status") == "queued"
+            and (job.get("meta") or {}).get("waiting")
+            and (job.get("meta") or {}).get("request")
+        ]
+        recovery = await asyncio.to_thread(recover_interrupted_batches, db, settings)
+        if recovery["batches"]:
+            log.info("interrupted batch recovery: %s", recovery)
         db.mark_stale_jobs()
         db.delete_old_data(90)
         db.delete_expired_cache()
@@ -252,10 +283,18 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             mi.mediainfo_version() or "missing",
             [r["path"] for r in settings.data["roots"]],
         )
-        yield
-        await app.state.cd2_monitor.stop()
-        close_all_channels()
-        jobs.executor.shutdown(wait=False)
+        for request in queued_scans:
+            try:
+                start_scan(ScanRequest(**request))
+            except Exception:
+                log.exception("failed to restore queued scan: %s", request)
+        try:
+            yield
+        finally:
+            await app.state.cd2_monitor.stop()
+            await asyncio.to_thread(jobs.shutdown)
+            close_all_channels()
+            db.close()
 
     app = FastAPI(title="my-rename", version=__version__, lifespan=lifespan)
     app.state.settings = settings
@@ -365,6 +404,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "roots": [_root_status(root, native=bool(settings.data.get("cd2_native", True))) for root in settings.data["roots"]],
             "settings": {
                 "tmdb_configured": bool(settings.tmdb_token),
+                "cd2_configured": bool(settings.data.get("cd2_url")),
                 "tmdb_language": settings.data["tmdb_language"],
                 "rename_folders": bool(settings.data["rename_folders"]),
                 "rename_sidecars": bool(settings.data["rename_sidecars"]),
@@ -406,6 +446,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     # settings
     # ------------------------------------------------------------------
+    @app.get("/api/overrides")
+    def get_overrides():
+        return {"overrides": db.list_overrides()}
+
+    @app.put("/api/overrides")
+    def put_overrides(payload: dict):
+        values = payload.get("overrides")
+        if not isinstance(values, dict) or len(values) > 2000:
+            raise HTTPException(status_code=400, detail="匹配规则格式错误或超过 2000 条")
+        if any(not isinstance(path, str) or not path.startswith("/") or not isinstance(value, dict)
+               for path, value in values.items()):
+            raise HTTPException(status_code=400, detail="匹配规则必须包含绝对路径和对象值")
+        db.replace_overrides(values)
+        return {"ok": True, "count": len(values)}
+
     @app.get("/api/settings")
     def get_settings():
         return settings.public()
@@ -670,6 +725,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def start_scan(payload: ScanRequest):
         limit = int(settings.data.get("max_parallel_scans", 5))
         root_path, _root = _resolve_root(payload.root)
+        if payload.auto_organize and payload.mode == "organize" and not (payload.target_root or "").strip():
+            raise HTTPException(status_code=400, detail="自动目录整理必须明确选择目标目录")
         # A fresh scan supersedes the previous scan task for this library: drop
         # its stored job/result so an interrupted run cannot linger in history.
         jobs.clear_scan_root(root_path, keep_active=True)
@@ -692,9 +749,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         snapshot = Settings(settings.path, copy.deepcopy(settings.data), apply_env=False)
 
         partial: list[dict] = []
-        auto_states: dict[str, dict] = {}
-        item_states: dict[str, str] = {}
-        item_issues: dict[str, str] = {}
+        partial_by_path: dict[str, dict] = {}
+        auto_states = VersionedDict()
+        item_states = VersionedDict()
+        item_issues = VersionedDict()
         job_holder: dict = {}
         manual_queue: list = []
 
@@ -704,9 +762,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 job.discovered = count
 
         def on_item(item):
-            partial.append(item.to_dict())
+            entry = item.to_dict()
+            partial.append(entry)
+            partial_by_path[item.path] = entry
             item_states[item.path] = "recognized"
-            group_key = posixpath.dirname(item.path)
+            group_key = group_key_for_path(item.path)
             current = auto_states.get(group_key) or {}
             if current.get("status") not in ("queued", "organizing", "done"):
                 auto_states[group_key] = {
@@ -782,11 +842,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 # 用新文件名重解析 release（保留平台检测），并同步刷新已下发的
                 # partial 条目。path 保持不变，避免 item_states/override 键失配。
                 new_name = posixpath.basename(target)
-                old_release = None
-                for entry in partial:
-                    if entry.get("path") == source:
-                        old_release = entry.get("release")
-                        break
+                entry = partial_by_path.get(source)
+                old_release = (entry or {}).get("release")
                 parsed = parse_release_name(new_name)
                 parsed.web_source = best_web_source(
                     parsed.web_source, (old_release or {}).get("web_source")
@@ -795,11 +852,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 renamed_info[source] = {
                     "name": new_name, "release": rel_dict, "proposed": new_name,
                 }
-                for entry in partial:
-                    if entry.get("path") == source:
-                        entry["name"] = new_name
-                        entry["release"] = rel_dict
-                        entry["proposed"] = new_name
+                if entry is not None:
+                    entry["name"] = new_name
+                    entry["release"] = rel_dict
+                    entry["proposed"] = new_name
 
             def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
                 """partial=True: 手动队列只提交了组内部分文件——只更新这些
@@ -1021,7 +1077,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     worker_tmdb.close()
 
             def on_group_done(group_items):
-                group_key = posixpath.dirname(group_items[0].path)
+                group_key = group_key_for_path(group_items[0].path)
                 with group_lock:
                     done_groups.add(group_key)
                     group_items_store[group_key] = group_items
@@ -1065,16 +1121,13 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     for item in remaining:
                         item_states[item.path] = "probe_error"
                     return
-                unmatched = any(
-                    item.match is None
-                    and not (override_map.get(item.path) or {}).get("tmdb_id")
-                    for item in remaining
-                )
-                if unmatched:
+                review_reason = auto_group_review_reason(remaining, override_map)
+                if review_reason:
                     auto_stats["skipped"] += 1
                     auto_states[group_key] = {"status": "review", "total": len(remaining)}
                     for item in remaining:
                         item_states[item.path] = "review"
+                        item_issues[item.path] = review_reason
                     return
                 # 逐文件套用各自版本子组的 override，避免跨版本覆盖。
                 requests = []
@@ -1151,7 +1204,7 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     job.scan_stage = ""
                 tmdb.close()
 
-        job = jobs.submit("scan", run, limit=limit)
+        job = jobs.submit("scan", run, limit=limit, queue=True)
         if job is None:
             raise HTTPException(
                 status_code=409,
@@ -1162,6 +1215,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "root": root_path, "root_name": _root.get("name") or root_path,
             "mode": "organize" if payload.mode == "organize" else "inplace",
             "auto": payload.auto_organize, "target_root": payload.target_root,
+            "request": payload.model_dump(),
+            "waiting": job.id in jobs.waiting,
         }
         job.partial = partial
         db.set_job_meta(job.id, job.meta)
@@ -1175,6 +1230,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     def list_jobs(limit: int = Query(20, ge=1, le=100)):
         return jobs.list(limit)
 
+    @app.post("/api/jobs/pause-all")
+    def pause_all_jobs():
+        return {"ok": True, "changed": jobs.pause_all(True)}
+
+    @app.post("/api/jobs/resume-all")
+    def resume_all_jobs():
+        return {"ok": True, "changed": jobs.pause_all(False)}
+
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
         job = jobs.get(job_id)
@@ -1183,23 +1246,40 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         return job
 
     @app.get("/api/jobs/{job_id}/partial")
-    def get_job_partial(job_id: str, since: int = Query(0, ge=0)):
+    def get_job_partial(
+        job_id: str,
+        since: int = Query(0, ge=0),
+        auto_since: int = Query(0, ge=0),
+        item_since: int = Query(0, ge=0),
+        issue_since: int = Query(0, ge=0),
+    ):
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="任务不存在")
         with jobs.lock:
             live = jobs.jobs.get(job_id)
-            auto_states = dict(live.auto_states) if live else {}
-            item_states = dict(live.item_states) if live else {}
-            item_issues = dict(live.item_issues) if live else {}
-        all_items = jobs.partial(job_id) or []
+            if live:
+                auto_states = live.auto_states.changes_since(auto_since)
+                item_states = live.item_states.changes_since(item_since)
+                item_issues = live.item_issues.changes_since(issue_since)
+                state_versions = {
+                    "auto": live.auto_states.revision,
+                    "item": live.item_states.revision,
+                    "issue": live.item_issues.revision,
+                }
+            else:
+                auto_states, item_states, item_issues = {}, {}, {}
+                state_versions = {"auto": 0, "item": 0, "issue": 0}
+        page = jobs.partial_page(job_id, since)
+        items, total = page if page is not None else ([], 0)
         return {
             "id": job_id, "status": job["status"],
-            "items": all_items[since:since + 500],
-            "total": len(all_items),
+            "items": items,
+            "total": total,
             "auto_states": auto_states,
             "item_states": item_states,
             "item_issues": item_issues,
+            "state_versions": state_versions,
             # 服务重启后内存态丢失（partial/auto_states/item_states 为空）：
             # 前端据此提示该库需要重新扫描，而不是静默清空。
             "restart_lost": live is None and job["status"] in ("running", "cancelled"),

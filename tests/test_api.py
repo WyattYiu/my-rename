@@ -142,3 +142,25 @@ def test_rescan_and_root_removal_clear_scan_job_records(tmp_path: Path):
         removed = client.put("/api/settings", json={"roots": []})
         assert removed.status_code == 200
         assert client.get(f"/api/jobs/{second}").status_code == 404
+
+
+def test_matching_rules_are_shared_and_create_aliases(tmp_path: Path):
+    data = tmp_path / "data"
+    data.mkdir()
+    app = create_app(str(data))
+    override = {
+        "tmdb_id": 100,
+        "media_type": "tv",
+        "source_title": "My Show",
+        "year": 2020,
+        "manual": {"source": "WEB-DL"},
+    }
+    with TestClient(app) as client:
+        saved = client.put("/api/overrides", json={
+            "overrides": {"/library/My.Show.S01E01.mkv": override},
+        })
+        assert saved.status_code == 200
+        restored = client.get("/api/overrides").json()["overrides"]
+        assert restored["/library/My.Show.S01E01.mkv"] == override
+        assert app.state.db.match_alias("my show", 2020, "tv") == 100
+        assert app.state.db.match_alias("my show", 2021, "tv") is None

@@ -1,0 +1,283 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+function loadApp() {
+  const elements = new Map();
+  class ClassList {
+    constructor() { this.values = new Set(); }
+    add(...names) { names.forEach((name) => this.values.add(name)); }
+    remove(...names) { names.forEach((name) => this.values.delete(name)); }
+    contains(name) { return this.values.has(name); }
+    toggle(name, force) {
+      const enabled = force === undefined ? !this.values.has(name) : !!force;
+      if (enabled) this.values.add(name); else this.values.delete(name);
+      return enabled;
+    }
+  }
+  function element(id) {
+    if (elements.has(id)) return elements.get(id);
+    const node = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      open: false,
+      options: [],
+      dataset: {},
+      classList: new ClassList(),
+      add(option) { this.options.push(option); },
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      closest(selector) {
+        if (selector !== '.field') return null;
+        if (!this.field) this.field = element(`${id}-field`);
+        return this.field;
+      },
+    };
+    elements.set(id, node);
+    return node;
+  }
+  const document = {
+    hidden: false,
+    body: element('body'),
+    activeElement: null,
+    addEventListener() {},
+    querySelector(selector) {
+      if (/^#[A-Za-z0-9_-]+$/.test(selector)) return element(selector.slice(1));
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  class HTMLSelectElement {}
+  Object.defineProperty(HTMLSelectElement.prototype, 'value', {
+    configurable: true,
+    get() { return this._value || ''; },
+    set(value) { this._value = String(value); },
+  });
+  const storage = new Map();
+  const context = {
+    console,
+    document,
+    window: { addEventListener() {}, scrollTo() {} },
+    HTMLSelectElement,
+    Element: class {},
+    Option: class { constructor(value, text) { this.value = value; this.textContent = text; } },
+    localStorage: {
+      getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+      setItem(key, value) { storage.set(key, String(value)); },
+    },
+    location: { hash: '' },
+    history: { replaceState() {} },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: async () => { throw new Error('Unexpected network request in test'); },
+  };
+  vm.createContext(context);
+  const filename = path.join(__dirname, '..', 'app', 'web', 'app.js');
+  let source = fs.readFileSync(filename, 'utf8');
+  source = source.replace(/\}\)\(\);\s*$/, `
+    globalThis.__test = {
+      state, versionKey, versionGroups, versionSummary, seasonVersionItems,
+      renderSeasonFiles, groupHtml, mergeManualEdits, openMatch, saveMatch,
+      rebuildItemIndexes,
+      setHooks(hooks) {
+        if (hooks.api) api = hooks.api;
+        if (hooks.refreshProposedBatch) refreshProposedBatch = hooks.refreshProposedBatch;
+        if (hooks.previewGroupPlan) previewGroupPlan = hooks.previewGroupPlan;
+        if (hooks.queueConfirmedGroup) queueConfirmedGroup = hooks.queueConfirmedGroup;
+        if (hooks.renderItems) renderItems = hooks.renderItems;
+        if (hooks.updateSelection) updateSelection = hooks.updateSelection;
+        if (hooks.toast) toast = hooks.toast;
+      },
+    };
+  })();`);
+  vm.runInContext(source, context, { filename });
+  return { app: context.__test, element, storage };
+}
+
+function media() {
+  return {
+    container: 'MKV',
+    video: {
+      resolution: '1080p', codec_short: 'H.264', bit_depth: 8,
+      fps: 25, fps_text: '25', hdr: { display: 'SDR', label: 'SDR', sdr: true },
+    },
+    audios: [{ label: 'AAC2.0' }],
+    best_audio_index: 0,
+  };
+}
+
+function item(pathValue, source = 'WEB-DL', season = 1, episode = 1) {
+  return {
+    path: pathValue,
+    name: pathValue.split('/').pop(),
+    rootPath: '/lib',
+    size: 1024,
+    mtime: 1,
+    seen_at: 1,
+    release: {
+      title: 'Show', year: 2020, media_type: 'tv', season, episode,
+      source, resolution_hint: '1080p', video_codec_hint: 'H.264',
+      hdr_hints: ['HDR10'], fps_hint: '25', audio_hints: ['AAC'],
+    },
+    media: media(),
+    match: { tmdb_id: 123, media_type: 'tv', title: 'Show', year: 2020, score: 1 },
+    candidates: [],
+    proposed: pathValue.split('/').pop(),
+    mode: 'inplace',
+  };
+}
+
+function prepareMatch(app, scope, items, overrides = {}) {
+  app.state.items = items;
+  app.state.status = { settings: { tmdb_configured: false } };
+  app.state.overrides = new Map(Object.entries(overrides));
+  app.state.matchGroupPaths = items.map((entry) => entry.path);
+  app.state.matchScope = scope;
+  app.rebuildItemIndexes();
+  app.openMatch(items[0].path);
+}
+
+test('show matching exposes technical fields and organize hides TMDB editing only', () => {
+  const { app, element } = loadApp();
+  const items = [item('/lib/Show.S01E01.WEB-DL.mkv'), item('/lib/Show.S01E02.WEB-DL.mkv', 'WEB-DL', 1, 2)];
+  prepareMatch(app, 'show', items);
+  assert.equal(element('match-manual-fields').classList.contains('hidden'), false);
+  assert.equal(element('match-query-search').classList.contains('hidden'), false);
+  assert.match(element('match-manual-hint').textContent, /其他版本字段保持原值/);
+
+  app.state.matchScope = 'organize';
+  app.state.matchGroupPaths = items.map((entry) => entry.path);
+  app.openMatch(items[0].path);
+  assert.equal(element('match-manual-fields').classList.contains('hidden'), false);
+  assert.equal(element('match-id-search').classList.contains('hidden'), true);
+  assert.equal(element('match-query-search').classList.contains('hidden'), true);
+  assert.equal(element('match-identity-fields').classList.contains('hidden'), true);
+  assert.equal(element('match-results').classList.contains('hidden'), true);
+  assert.equal(element('match-selected').classList.contains('hidden'), false);
+  assert.match(element('match-selected').innerHTML, /TMDB 123/);
+  assert.equal(element('btn-match-save').textContent, '生成整理预览');
+});
+
+test('show save applies only edited fields and preserves other version values', async () => {
+  const { app, element } = loadApp();
+  const items = [item('/lib/Show.S01E01.WEB-DL.mkv'), item('/lib/Show.S01E01.BluRay.mkv')];
+  prepareMatch(app, 'show', items, {
+    [items[0].path]: { tmdb_id: 123, media_type: 'tv', manual: { source: 'WEB-DL', hdr: 'HDR10' } },
+    [items[1].path]: { tmdb_id: 123, media_type: 'tv', manual: { source: 'BluRay', fps_tag: '50fps' } },
+  });
+  element('match-source').value = 'HDTV';
+  app.state.matchChoice = { tmdb_id: 123, media_type: 'tv', title: 'Show', year: 2020 };
+  let queued = null;
+  let lookupCalls = 0;
+  app.setHooks({
+    api: async (url) => {
+      if (url.startsWith('/api/tmdb/lookup')) lookupCalls += 1;
+      return url === '/api/overrides' ? { ok: true } : app.state.matchChoice;
+    },
+    refreshProposedBatch: async () => {},
+    queueConfirmedGroup: async (targets) => { queued = targets; return 'noop'; },
+    renderItems: () => {}, updateSelection: () => {}, toast: () => {},
+  });
+  await app.saveMatch();
+  assert.equal(lookupCalls, 1);
+  assert.equal(app.state.overrides.get(items[0].path).manual.source, 'HDTV');
+  assert.equal(app.state.overrides.get(items[1].path).manual.source, 'HDTV');
+  assert.equal(app.state.overrides.get(items[0].path).manual.hdr, 'HDR10');
+  assert.equal(app.state.overrides.get(items[1].path).manual.fps_tag, '50fps');
+  assert.deepEqual(Array.from(queued), items.map((entry) => entry.path));
+  assert.equal(app.state.selected.size, 0, 'saving a show match must not select the whole group');
+});
+
+test('show save preserves unrelated existing selection', async () => {
+  const { app } = loadApp();
+  const items = [item('/lib/Show.S01E01.WEB-DL.mkv'), item('/lib/Show.S01E02.WEB-DL.mkv', 'WEB-DL', 1, 2)];
+  prepareMatch(app, 'show', items);
+  app.state.selected = new Set(['/lib/Already.Selected.mkv']);
+  app.setHooks({
+    refreshProposedBatch: async () => {}, queueConfirmedGroup: async () => 'noop',
+    renderItems: () => {}, updateSelection: () => {}, toast: () => {},
+  });
+  await app.saveMatch();
+  assert.deepEqual([...app.state.selected], ['/lib/Already.Selected.mkv']);
+});
+
+test('organize editor preserves TMDB and opens preview without queueing writes', async () => {
+  const { app, element } = loadApp();
+  const items = [item('/lib/Show.S01E01.WEB-DL.mkv'), item('/lib/Show.S01E01.BluRay.mkv')];
+  prepareMatch(app, 'organize', items, {
+    [items[0].path]: { tmdb_id: 123, season: 1, episode: 1, manual: { source: 'WEB-DL', hdr: 'HDR10' } },
+    [items[1].path]: { tmdb_id: 123, season: 1, episode: 1, manual: { source: 'BluRay', fps_tag: '50fps' } },
+  });
+  const originalMatches = items.map((entry) => entry.match);
+  element('match-source').value = 'HDTV';
+  let preview = null;
+  app.setHooks({
+    api: async (url) => {
+      if (url === '/api/overrides') return { ok: true };
+      throw new Error('organize must not call TMDB');
+    },
+    refreshProposedBatch: async () => {},
+    previewGroupPlan: async (group) => { preview = group; },
+    queueConfirmedGroup: async () => { throw new Error('organize preview must not queue writes'); },
+  });
+  await app.saveMatch();
+  assert.equal(preview.length, 2);
+  items.forEach((entry, index) => {
+    assert.equal(app.state.overrides.get(entry.path).tmdb_id, 123);
+    assert.equal(entry.match, originalMatches[index]);
+    assert.equal(app.state.overrides.get(entry.path).manual.source, 'HDTV');
+  });
+  assert.equal(app.state.overrides.get(items[0].path).manual.hdr, 'HDR10');
+  assert.equal(app.state.overrides.get(items[1].path).manual.fps_tag, '50fps');
+});
+
+test('manual edits can restore auto without clearing unrelated fields', () => {
+  const { app } = loadApp();
+  assert.deepEqual(
+    { ...app.mergeManualEdits({ source: 'WEB-DL', hdr: 'HDR10' }, { source: null }) },
+    { hdr: 'HDR10' },
+  );
+  assert.deepEqual(
+    { ...app.mergeManualEdits({ source: 'WEB-DL', hdr: 'HDR10' }, { source: 'HDTV' }) },
+    { source: 'HDTV', hdr: 'HDR10' },
+  );
+});
+
+test('multi versions nest inside the same season and use backend-compatible keys', () => {
+  const { app } = loadApp();
+  const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
+  const b = item('/lib/Show.S01E01.BluRay.mkv', 'BluRay');
+  assert.notEqual(app.versionKey(a), app.versionKey(b));
+  const stableKey = app.versionKey(a);
+  a.media.video.resolution = '2160p';
+  assert.equal(app.versionKey(a), stableKey, 'probe changes must not move files between release versions');
+  assert.equal(app.versionSummary([a, b]).get(1), 2);
+
+  const html = app.groupHtml('g0', 'tmdb:123', [a, b]);
+  assert.match(html, /data-auto-collapsed="0"/);
+  assert.match(html, /<span class="badge web">2 版本<\/span>/);
+  assert.equal((html.match(/class="season-head version-head"/g) || []).length, 2);
+  assert.equal((html.match(/class="group-file season-file version-file/g) || []).length, 2);
+});
+
+test('single-version seasons stay flat and version selection honors edited season', () => {
+  const { app } = loadApp();
+  const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
+  const b = item('/lib/Show.S01E02.WEB-DL.mkv', 'WEB-DL', 1, 2);
+  const flat = app.renderSeasonFiles('g0', 1, [a, b], false, '');
+  assert.equal(flat.includes('version-head'), false);
+
+  app.state.overrides.set(a.path, { season: 2 });
+  assert.deepEqual(app.seasonVersionItems([a, b], 2, app.versionKey(a)), [a]);
+  assert.deepEqual(app.seasonVersionItems([a, b], 1, app.versionKey(a)), [b]);
+});

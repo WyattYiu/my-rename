@@ -41,6 +41,19 @@ CREATE TABLE IF NOT EXISTS cache (
     expires_at REAL NOT NULL,
     PRIMARY KEY (namespace, key)
 );
+CREATE TABLE IF NOT EXISTS path_overrides (
+    path TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS match_aliases (
+    title TEXT NOT NULL,
+    year INTEGER NOT NULL DEFAULT 0,
+    media_type TEXT NOT NULL,
+    tmdb_id INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (title, year, media_type)
+);
 CREATE TABLE IF NOT EXISTS batches (
     id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
@@ -59,10 +72,12 @@ CREATE TABLE IF NOT EXISTS operations (
     status TEXT NOT NULL,
     error TEXT NOT NULL DEFAULT '',
     size INTEGER NOT NULL DEFAULT 0,
-    created_dirs TEXT NOT NULL DEFAULT '[]'
+    created_dirs TEXT NOT NULL DEFAULT '[]',
+    backend TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_operations_batch ON operations(batch_id);
 CREATE INDEX IF NOT EXISTS idx_operations_batch_seq ON operations(batch_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_batch_seq_unique ON operations(batch_id, seq);
 CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at DESC);
@@ -109,6 +124,10 @@ class Database:
         if "created_dirs" not in columns:
             conn.execute(
                 "ALTER TABLE operations ADD COLUMN created_dirs TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "backend" not in columns:
+            conn.execute(
+                "ALTER TABLE operations ADD COLUMN backend TEXT NOT NULL DEFAULT ''"
             )
         job_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
@@ -360,6 +379,71 @@ class Database:
         return int(row["c"]) if row else 0
 
     # ------------------------------------------------------------------
+    # Manual matching rules shared by every browser using this instance.
+    # ------------------------------------------------------------------
+    def list_overrides(self) -> dict[str, dict]:
+        rows = self.connection().execute(
+            "SELECT path, data FROM path_overrides ORDER BY updated_at"
+        ).fetchall()
+        result: dict[str, dict] = {}
+        for row in rows:
+            try:
+                value = json.loads(row["data"])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                result[str(row["path"])] = value
+        return result
+
+    def replace_overrides(self, values: dict[str, dict]) -> None:
+        from .tmdb import _normalize_title
+
+        now = time.time()
+        conn = self.connection()
+        try:
+            conn.execute("DELETE FROM path_overrides")
+            conn.executemany(
+                "INSERT INTO path_overrides (path, data, updated_at) VALUES (?, ?, ?)",
+                [(path, _json(value), now) for path, value in values.items()],
+            )
+            aliases = []
+            for value in values.values():
+                title = _normalize_title(str(value.get("source_title") or ""))
+                tmdb_id = value.get("tmdb_id")
+                media_type = str(value.get("media_type") or "")
+                try:
+                    year = int(value.get("year") or 0)
+                    tmdb_id = int(tmdb_id)
+                except (TypeError, ValueError):
+                    continue
+                if title and year > 0 and tmdb_id > 0 and media_type in ("movie", "tv"):
+                    aliases.append((title, year, media_type, tmdb_id, now))
+            conn.executemany(
+                """INSERT INTO match_aliases (title, year, media_type, tmdb_id, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(title, year, media_type) DO UPDATE SET
+                     tmdb_id=excluded.tmdb_id, updated_at=excluded.updated_at""",
+                aliases,
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def match_alias(self, title: str, year: int | None, media_type: str) -> int | None:
+        from .tmdb import _normalize_title
+
+        normalized = _normalize_title(title)
+        if not normalized or not year:
+            return None
+        row = self.connection().execute(
+            """SELECT tmdb_id FROM match_aliases
+               WHERE title=? AND year=? AND media_type=?""",
+            (normalized, int(year), media_type),
+        ).fetchone()
+        return int(row["tmdb_id"]) if row else None
+
+    # ------------------------------------------------------------------
     # generic cache (TMDB)
     # ------------------------------------------------------------------
     def cache_get(self, namespace: str, key: str) -> Any | None:
@@ -389,12 +473,13 @@ class Database:
     # rename history
     # ------------------------------------------------------------------
     def create_batch(
-        self, batch_id: str, *, dry_run: bool, summary: dict, created_at: float | None = None
+        self, batch_id: str, *, dry_run: bool, summary: dict,
+        created_at: float | None = None, status: str = "done",
     ) -> None:
         conn = self.connection()
         conn.execute(
-            "INSERT INTO batches (id, created_at, dry_run, status, summary) VALUES (?, ?, ?, 'done', ?)",
-            (batch_id, created_at or time.time(), 1 if dry_run else 0, _json(summary)),
+            "INSERT INTO batches (id, created_at, dry_run, status, summary) VALUES (?, ?, ?, ?, ?)",
+            (batch_id, created_at or time.time(), 1 if dry_run else 0, status, _json(summary)),
         )
         conn.commit()
 
@@ -402,18 +487,38 @@ class Database:
         conn = self.connection()
         conn.executemany(
             """INSERT INTO operations
-               (batch_id, seq, kind, source, target, status, error, size, created_dirs)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (batch_id, seq, kind, source, target, status, error, size, created_dirs, backend)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(batch_id, seq) DO UPDATE SET
+                 kind=excluded.kind, source=excluded.source, target=excluded.target,
+                 status=excluded.status, error=excluded.error, size=excluded.size,
+                 created_dirs=excluded.created_dirs, backend=excluded.backend""",
             [
                 (
-                    batch_id, index, op.get("kind", "file"), op.get("source", ""),
-                    op.get("target", ""), op.get("status", ""), op.get("reason", ""),
+                    batch_id, int(op.get("seq", index)), op.get("kind", "file"), op.get("source", ""),
+                    op.get("target", ""), op.get("result", op.get("status", "")),
+                    op.get("reason", op.get("error", "")),
                     int(op.get("size") or 0), _json(op.get("created_dirs") or []),
+                    op.get("backend", "local"),
                 )
                 for index, op in enumerate(ops)
             ],
         )
         conn.commit()
+
+    def finish_batch(self, batch_id: str, *, status: str, summary: dict) -> None:
+        conn = self.connection()
+        conn.execute(
+            "UPDATE batches SET status=?, summary=? WHERE id=?",
+            (status, _json(summary), batch_id),
+        )
+        conn.commit()
+
+    def running_batches(self) -> list[str]:
+        rows = self.connection().execute(
+            "SELECT id FROM batches WHERE status IN ('running', 'interrupted') ORDER BY created_at"
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
 
     def list_batches(self, limit: int = 30) -> list[dict]:
         rows = self.connection().execute(

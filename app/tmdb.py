@@ -399,6 +399,22 @@ class TMDBClient:
     def match(
         self, parsed: ParsedRelease, *, threshold: float = 0.55
     ) -> tuple[TMDBMatch | None, list[TMDBMatch]]:
+        if self.enabled and self.db is not None and hasattr(self.db, "match_alias"):
+            types = ["tv"] if parsed.media_type == "tv" else ["movie", "tv"]
+            for title in [parsed.title, *parsed.title_variants]:
+                for media_type in types:
+                    tmdb_id = self.db.match_alias(title, parsed.year, media_type)
+                    if not tmdb_id:
+                        continue
+                    try:
+                        remembered = self.lookup(tmdb_id, media_type)
+                    except TMDBError:
+                        continue
+                    if remembered is not None:
+                        remembered.auto = True
+                        remembered.score = 1.0
+                        remembered.raw_score = 1.0
+                        return remembered, [remembered]
         candidates = self.candidates(parsed)
         if not candidates:
             return None, []

@@ -11,8 +11,9 @@ import threading
 import re
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 from .config import Settings
@@ -283,6 +284,10 @@ def _group_dir(path: str) -> str:
     return parent
 
 
+def group_key_for_path(path: str) -> str:
+    return _group_dir(path)
+
+
 def _wait_if_paused(pause_event, cancel_event) -> None:
     while pause_event is not None and not pause_event.is_set():
         if cancel_event is not None and cancel_event.is_set():
@@ -305,6 +310,34 @@ def _live_interval(live: Settings | None, fallback: Settings) -> float:
         return max(0.0, min(60.0, float(source.data.get("scan_interval", 3.0) or 0)))
     except (TypeError, ValueError):
         return 0.0
+
+
+try:
+    _GLOBAL_PROBE_LIMIT = max(1, int(os.environ.get("MYRENAME_GLOBAL_PROBE_LIMIT", "8")))
+except ValueError:
+    _GLOBAL_PROBE_LIMIT = 8
+_GLOBAL_PROBE_PERMITS = threading.BoundedSemaphore(_GLOBAL_PROBE_LIMIT)
+
+
+@contextmanager
+def _probe_slot():
+    _GLOBAL_PROBE_PERMITS.acquire()
+    try:
+        yield
+    finally:
+        _GLOBAL_PROBE_PERMITS.release()
+
+
+def _probe_error_kind(error: Exception | str) -> str:
+    text = str(error).lower()
+    if any(token in text for token in ("403", "429", "forbidden", "rate limit", "限流", "风控")):
+        return "throttled"
+    if any(token in text for token in (
+        "timeout", "timed out", "超时", "connection", "网络", "reset", "unavailable",
+        "deadline", "eof", "502", "503", "504",
+    )):
+        return "transient"
+    return "permanent"
 
 
 def _probe_workers(settings: Settings) -> int:
@@ -391,39 +424,47 @@ def scan_root(
     def local_probe(entry):
         if on_stage is not None:
             on_stage(entry.path, "probing")
-        return probe_runner.probe(entry.path, **probe_kwargs)
+        with _probe_slot():
+            return probe_runner.probe(entry.path, **probe_kwargs)
 
     if use_probe and total and not sequential:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe") as pool:
             futures = {}
-            for index, entry in enumerate(files):
-                futures[pool.submit(local_probe, entry)] = index
+            next_index = 0
+            max_inflight = max(1, workers * 2)
+
+            def submit_next() -> None:
+                nonlocal next_index
+                if next_index < total:
+                    future = pool.submit(local_probe, files[next_index])
+                    futures[future] = next_index
+                    next_index += 1
+
+            for _ in range(min(max_inflight, total)):
+                submit_next()
             done = 0
-            for future in as_completed(futures):
+            while futures:
                 if cancel_event is not None and cancel_event.is_set():
                     for pending in futures:
                         pending.cancel()
                     raise JobCancelled()
-                index = futures[future]
-                done += 1
-                try:
-                    media_by_index[index] = future.result()
-                    stats["probed"] += 1
-                except ProbeError as exc:
-                    media_by_index[index] = None
-                    errors_by_index[index] = str(exc)
-                    stats["probe_failed"] += 1
-                    time.sleep(3)
-                except Exception as exc:  # a single broken file must not stop a scan
-                    media_by_index[index] = None
-                    errors_by_index[index] = f"{type(exc).__name__}: {exc}"
-                    stats["probe_failed"] += 1
-                    time.sleep(3)
-                progress(
-                    done,
-                    total_steps,
-                    f"解析媒体信息 {done}/{total}",
-                )
+                completed, _ = wait(tuple(futures), return_when=FIRST_COMPLETED)
+                for future in completed:
+                    index = futures.pop(future)
+                    done += 1
+                    try:
+                        media_by_index[index] = future.result()
+                        stats["probed"] += 1
+                    except ProbeError as exc:
+                        media_by_index[index] = None
+                        errors_by_index[index] = str(exc)
+                        stats["probe_failed"] += 1
+                    except Exception as exc:  # a single broken file must not stop a scan
+                        media_by_index[index] = None
+                        errors_by_index[index] = f"{type(exc).__name__}: {exc}"
+                        stats["probe_failed"] += 1
+                    progress(done, total_steps, f"解析媒体信息 {done}/{total}")
+                    submit_next()
     else:
         for index in range(total):
             media_by_index[index] = None
@@ -453,18 +494,17 @@ def scan_root(
             if on_stage is not None:
                 on_stage(entry.path, "probing")
             try:
-                media_by_index[index] = probe_runner.probe(entry.path, **probe_kwargs)
+                with _probe_slot():
+                    media_by_index[index] = probe_runner.probe(entry.path, **probe_kwargs)
                 stats["probed"] += 1
             except ProbeError as exc:
                 media_by_index[index] = None
                 errors_by_index[index] = str(exc)
                 stats["probe_failed"] += 1
-                time.sleep(3)
             except Exception as exc:
                 media_by_index[index] = None
                 errors_by_index[index] = f"{type(exc).__name__}: {exc}"
                 stats["probe_failed"] += 1
-                time.sleep(3)
             progress(index * 2 + 1, total_steps, f"解析媒体信息 {index + 1}/{total}")
         if on_stage is not None:
             on_stage(entry.path, "recognizing")
@@ -486,6 +526,7 @@ def scan_root(
             group_index=group_done[group_key],
             group_total=group_totals.get(group_key, 0),
             error=error,
+            error_kind=_probe_error_kind(error) if error else "",
         )
 
         if tmdb.enabled and parsed.title:
@@ -676,60 +717,43 @@ def scan_cd2(
     discovery_thread.start()
 
     items: list[ScanItem] = []
-    pending_group: list[ScanItem] = []
-    pending_key: str | None = None
+    groups: dict[str, list[ScanItem]] = {}
+    group_order: list[str] = []
     stats = {
         "total": 0, "probed": 0, "probe_failed": 0, "matched": 0,
         "needs_review": 0, "errors": 0, "match_failed": 0,
         "truncated": False, "elapsed": 0.0,
     }
 
-    def finish_group():
-        nonlocal pending_group, pending_key
-        if on_group_done is not None and pending_group:
-            try:
-                on_group_done(pending_group)
-            except Exception:
-                log.exception("scan group callback failed")
-        pending_group = []
-        pending_key = None
-
-    def probe_one(entry: FileEntry) -> tuple[dict | None, str]:
-        """Probe one remote file.
-
-        TMDB matching and group callbacks stay in the consumer thread, so the
-        existing group order (and the organize queue) is unchanged while the
-        slow ffprobe / HTTP part runs in the probe pool.
-        """
+    def probe_one(entry: FileEntry) -> tuple[dict | None, str, str]:
+        """Probe one remote file while matching stays ordered in the consumer."""
         if fast:
-            return None, ""
+            return None, "", ""
         probe_kwargs = {"refresh": True} if refresh else {}
-        # Cache hit means probe_remote will not read a single byte from the
-        # stream: skip download_url entirely (one RPC less per file, and the
-        # cloud provider is never touched for already-known files).
         if not refresh:
             cached = probe_runner.peek_cached(entry.path, entry.size, entry.mtime)
             if cached:
-                return cached, ""
+                return cached, "", ""
         try:
-            url = download_url(
-                settings.data.get("cd2_url") or "", entry.path,
-                username=settings.data.get("cd2_username", ""),
-                password=settings.data.get("cd2_password", ""),
-                token=settings.data.get("cd2_token", ""),
-            )
-            media = probe_runner.probe_remote(
-                entry.path, url, size=entry.size, mtime=entry.mtime, **probe_kwargs,
-                refetch_url=lambda: download_url(
+            with _probe_slot():
+                url = download_url(
                     settings.data.get("cd2_url") or "", entry.path,
                     username=settings.data.get("cd2_username", ""),
                     password=settings.data.get("cd2_password", ""),
                     token=settings.data.get("cd2_token", ""),
-                ),
-            )
-            return media, ""
+                )
+                media = probe_runner.probe_remote(
+                    entry.path, url, size=entry.size, mtime=entry.mtime, **probe_kwargs,
+                    refetch_url=lambda: download_url(
+                        settings.data.get("cd2_url") or "", entry.path,
+                        username=settings.data.get("cd2_username", ""),
+                        password=settings.data.get("cd2_password", ""),
+                        token=settings.data.get("cd2_token", ""),
+                    ),
+                )
+            return media, "", ""
         except Exception as exc:
-            return None, f"{type(exc).__name__}: {exc}"
+            return None, f"{type(exc).__name__}: {exc}", _probe_error_kind(exc)
 
     group_done: dict[str, int] = {}
     # 每库并发探测数即时生效：提交闸门逐次读取 live 设置；线程池按
@@ -799,25 +823,25 @@ def scan_cd2(
                     break
                 continue
             entry, future = pending.popleft()
-            media, error = future.result()
+            media, error, error_kind = future.result()
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelled()
 
-            # Probe backoff is shared by the whole library and evaluated in
-            # the consumer, which also stops new submissions while cooling down.
             if error:
                 stats["probe_failed"] += 1
-                probe_streak += 1
-                delay = probe_waits[min(probe_streak, len(probe_waits)) - 1]
-                if on_probe_backoff is not None:
-                    # 带上最近一次失败原因（截断），让前端冷却提示不再是黑盒。
-                    on_probe_backoff(probe_streak, delay, str(error)[:200])
-                _paced_sleep(delay, pause_event, cancel_event)
-                if probe_streak >= len(probe_waits):
-                    if on_probe_halt is not None:
-                        on_probe_halt(probe_streak)
-                    _wait_if_paused(pause_event, cancel_event)
-                    probe_streak = 0
+                stats[f"probe_{error_kind}"] = stats.get(f"probe_{error_kind}", 0) + 1
+                if error_kind != "permanent":
+                    probe_streak += 1
+                    waits = probe_waits if error_kind == "throttled" else [5.0, 15.0, 30.0, 60.0, 120.0]
+                    delay = waits[min(probe_streak, len(waits)) - 1]
+                    if on_probe_backoff is not None:
+                        on_probe_backoff(probe_streak, delay, str(error)[:200])
+                    _paced_sleep(delay, pause_event, cancel_event)
+                    if probe_streak >= len(waits):
+                        if on_probe_halt is not None:
+                            on_probe_halt(probe_streak)
+                        _wait_if_paused(pause_event, cancel_event)
+                        probe_streak = 0
             elif not fast:
                 stats["probed"] += 1
                 if probe_streak and on_probe_recovered is not None:
@@ -833,6 +857,7 @@ def scan_cd2(
             item = ScanItem(
                 path=entry.path, name=entry.name, size=entry.size,
                 mtime=entry.mtime, release=parsed, media=media, error=error,
+                error_kind=error_kind,
                 group_index=group_done[group_key],
                 group_total=group_totals.get(group_key, 0),
             )
@@ -866,10 +891,9 @@ def scan_cd2(
             if on_item is not None:
                 on_item(item)
             group_key = _group_dir(entry.path)
-            if pending_key is not None and group_key != pending_key:
-                finish_group()
-            pending_key = group_key
-            pending_group.append(item)
+            if group_key not in groups:
+                group_order.append(group_key)
+            groups.setdefault(group_key, []).append(item)
             processed += 1
             progress(
                 processed,
@@ -883,13 +907,22 @@ def scan_cd2(
         else:
             executor.shutdown(wait=True)
         discovery_thread.join(timeout=5)
-        if cancelled:
-            # 中断时不把残留的半截组交给整理回调：它会被当作完整组
-            # 过闸门，导致部分集被提前移动、剩余集永远无人处理。
-            pending_group = []
-            pending_key = None
-        else:
-            finish_group()
+        complete = (
+            not cancelled
+            and discovery["error"] is None
+            and not discovery["truncated"]
+        )
+        if complete:
+            for group_key in group_order:
+                group = groups[group_key]
+                for group_index, item in enumerate(group, 1):
+                    item.group_index = group_index
+                    item.group_total = len(group)
+                if on_group_done is not None and group:
+                    try:
+                        on_group_done(group)
+                    except Exception:
+                        log.exception("scan group callback failed")
 
     if discovery["error"] is not None and not items:
         raise discovery["error"]
