@@ -719,6 +719,10 @@ def scan_cd2(
     items: list[ScanItem] = []
     groups: dict[str, list[ScanItem]] = {}
     group_order: list[str] = []
+    # 已触发 on_group_done 的组及触发时的计数：每组探测数达到预计数就立即
+    # 回调，不再攒到整个扫描结束（否则数千文件的 CD2 扫描中，早完成的组
+    # 会一直卡在「扫描识别中」，不进待处理也不触发整理）。
+    group_fired: dict[str, int] = {}
     stats = {
         "total": 0, "probed": 0, "probe_failed": 0, "matched": 0,
         "needs_review": 0, "errors": 0, "match_failed": 0,
@@ -894,6 +898,17 @@ def scan_cd2(
             if group_key not in groups:
                 group_order.append(group_key)
             groups.setdefault(group_key, []).append(item)
+            expected = group_totals.get(group_key, 0)
+            if (on_group_done is not None and expected
+                    and group_done[group_key] >= expected
+                    and group_fired.get(group_key) != group_done[group_key]):
+                # 扫描中再次发现同组文件时计数变化，允许重新触发一次，
+                # 避免后到的文件被永久留在 probing。
+                group_fired[group_key] = group_done[group_key]
+                try:
+                    on_group_done(groups[group_key])
+                except Exception:
+                    log.exception("scan group callback failed")
             processed += 1
             progress(
                 processed,
@@ -918,7 +933,11 @@ def scan_cd2(
                 for group_index, item in enumerate(group, 1):
                     item.group_index = group_index
                     item.group_total = len(group)
-                if on_group_done is not None and group:
+                if (on_group_done is not None and group
+                        and group_fired.get(group_key) != len(group)):
+                    # 未在扫描中途触发过的组（发现数与实际不符/新文件等）
+                    # 在此补发；已触发的跳过，避免重复整理。
+                    group_fired[group_key] = len(group)
                     try:
                         on_group_done(group)
                     except Exception:

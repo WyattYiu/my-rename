@@ -111,10 +111,14 @@ def test_scan_cd2_delivers_non_contiguous_show_as_one_complete_group(monkeypatch
         root, settings, FakeProbe(), FakeTMDB(), fast=True, on_group_done=groups.append
     )
 
-    assert [[item.name for item in group] for group in groups] == [
-        ["My.Show.S01E01.mkv", "My.Show.S01E02.mkv"],
-        ["Other.Movie.2024.mkv"],
-    ]
+    # 中途即触发回调后，回调顺序变为组完成顺序（Other.Movie 先完成）；
+    # 关键语义是非连续剧集仍作为完整组交付。
+    assert sorted(sorted(item.name for item in group) for group in groups) == sorted(
+        sorted(names) for names in [
+            ["My.Show.S01E01.mkv", "My.Show.S01E02.mkv"],
+            ["Other.Movie.2024.mkv"],
+        ]
+    )
     show_items = [item for item in result["items"] if item["name"].startswith("My.Show")]
     assert [item["group_index"] for item in show_items] == [1, 2]
     assert {item["group_total"] for item in show_items} == {2}
@@ -141,3 +145,46 @@ def test_scan_cd2_permanent_probe_error_does_not_cool_down(monkeypatch, tmp_path
     assert backoffs == []
     assert result["stats"]["probe_permanent"] == 1
     assert result["items"][0]["error_kind"] == "permanent"
+
+def test_scan_cd2_fires_group_done_immediately_when_probes_complete(monkeypatch, tmp_path: Path):
+    """回归：CD2 原生扫描不再等整个扫描结束才触发 on_group_done。
+    每组探测数达到发现阶段预计数时立即回调，早完成的组才能及时
+    进入待处理并触发整理队列。"""
+    events = []
+    root = "/115open/test"
+    tree = {
+        root: [
+            {"name": "Show.S01E01.mkv", "path": root + "/Show.S01E01.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+            {"name": "Show.S01E02.mkv", "path": root + "/Show.S01E02.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+            {"name": "Movie.2024.mkv", "path": root + "/Movie.2024.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+        ],
+    }
+
+    def on_item(item):
+        events.append(("item", item.name))
+
+    def on_group_done(group):
+        events.append(("group", tuple(item.name for item in group)))
+
+    monkeypatch.setattr("app.scanner.list_subfiles", lambda url, path, **kwargs: tree[path])
+    settings = Settings(str(tmp_path / "config.json"), {
+        "roots": [{"name": "test", "path": root}],
+        "concurrency": 1,
+        "scan_interval": 0,
+        "discover_batch_pause": 0,
+        "min_size_mb": 0,
+    })
+    scan_cd2(root, settings, FakeProbe(), FakeTMDB(), fast=True, on_item=on_item, on_group_done=on_group_done)
+
+    # 每组最后一个文件处理后、下一个文件开始前，on_group_done 必须已经发生
+    # （而不是等扫描收尾）
+    def next_item_index(name):
+        idx = next(i for i, e in enumerate(events) if e == ("item", name))
+        return next((i for i, e in enumerate(events[idx + 1:], idx + 1) if e[0] == "item"), len(events))
+
+    movie_bound = next_item_index("Movie.2024.mkv")
+    assert ("group", ("Movie.2024.mkv",)) in events[:movie_bound]
+    show_bound = next_item_index("Show.S01E02.mkv")
+    assert ("group", ("Show.S01E01.mkv", "Show.S01E02.mkv")) in events[:show_bound]
+    # 收尾不重复触发
+    assert sum(1 for e in events if e[0] == "group") == 2
