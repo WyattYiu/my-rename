@@ -164,3 +164,29 @@ def test_matching_rules_are_shared_and_create_aliases(tmp_path: Path):
         assert restored["/library/My.Show.S01E01.mkv"] == override
         assert app.state.db.match_alias("my show", 2020, "tv") == 100
         assert app.state.db.match_alias("my show", 2021, "tv") is None
+
+def test_queue_group_uses_scan_group_key(tmp_path: Path):
+    """Regression: 整剧匹配跨 Season 子目录提交整理队列时，入队组键必须与
+    扫描引擎的 _group_dir 一致（Season 合并到剧集根目录）。否则 defer 条目
+    存在季目录键下，on_group_done 合并不到手动 override，整组会永久卡在
+    「已确认待整理」且被审核闸门误判为低置信度。"""
+    from app.jobs import Job
+
+    data = tmp_path / "data"
+    data.mkdir()
+    app = create_app(str(data))
+    with TestClient(app) as client:
+        job = Job(id="t-queue-key", kind="scan", status="running", meta={"auto": True})
+        with app.state.jobs.lock:
+            app.state.jobs.jobs[job.id] = job
+
+        season_dir = "/media/终极一班 (2005)/Season 1"
+        resp = client.post(
+            f"/api/jobs/{job.id}/queue",
+            json={"defer": True, "items": [{"path": f"{season_dir}/E01.mkv", "mode": "inplace"}]},
+        )
+        assert resp.status_code == 200
+        # 状态键是剧集根目录，而不是 Season 子目录
+        assert "/media/终极一班 (2005)" in job.auto_states
+        assert season_dir not in job.auto_states
+        assert job.manual_queue[0]["key"] == "/media/终极一班 (2005)"

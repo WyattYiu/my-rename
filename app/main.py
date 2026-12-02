@@ -1298,7 +1298,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 raise HTTPException(status_code=409, detail="仅扫描任务不能加入整理队列")
             if len(live.manual_queue) >= 50:
                 raise HTTPException(status_code=409, detail="待整理队列已满")
-            group_key = posixpath.dirname(payload.items[0].path)
+            # 用扫描引擎同一套组键（Season 子目录合并到剧集根目录）：
+            # 否则整剧匹配跨季提交的 defer 条目存在季目录键下，
+            # on_group_done（剧集根键）合并不到 override，审核闸门会把
+            # 已手动确认的整组误判为低置信度，永久卡在「已确认待整理」。
+            group_key = group_key_for_path(payload.items[0].path)
             group_status = (live.auto_states.get(group_key) or {}).get("status")
             # 多版本：同目录允许多批（不同路径）分别入队；仅拒绝正在整理/已整理
             # 的组，或本批路径已在队列/整理中（重复提交）。
