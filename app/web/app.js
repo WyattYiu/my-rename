@@ -813,7 +813,7 @@
       const discovered = task ? (task.discovered || 0) : 0;
       const stageText = task && task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
       const currentName = task && task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
-      const discoveredText = task && task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
+      const discoveredText = task && task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件${segmentText(task.done || 0, task.total)}` : "";
       const etaText = task && task.status === "running" && task.etaSeconds !== null && task.etaSeconds !== undefined ? ` · 剩余 ${fmtEta(task.etaSeconds)}` : "";
       const status = task
         ? (task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}${etaText}` : task.status === "done" ? "完成" : task.status === "cancelled" ? "已中断" : task.status === "queued" ? `排队中${task.queuePosition ? ` · 第 ${task.queuePosition} 位` : ""}` : task.status)
@@ -843,7 +843,7 @@
           <button class="btn tiny danger" data-root-cancel="${task ? esc(task.jobId) : ""}" ${running ? "" : "disabled"}>中断</button>
           <span class="scan-root-status" title="${esc(task && task.currentFile ? task.currentFile : status)}">${esc(status)}</span>
         </div>
-        ${task ? `<div class="root-progress"><div class="progress" role="progressbar" aria-label="${esc(root.name)}进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
+        ${task ? `<div class="root-progress"><div class="progress" role="progressbar" aria-label="${esc(root.name)}进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="progress-bar" style="width:${pct}%"></div></div><div class="progress-meta"><span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件${segmentText(task.done || 0, task.total)}`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span></div></div>` : ""}
         <div class="probe-alert ${task && task.alert ? "" : "hidden"}">${esc(task && task.alert || "")}</div>
         ${state.restartLost && state.restartLost[root.path] ? `<div class="probe-alert warn">服务重启导致上次扫描的中间状态丢失，请重新扫描</div>` : ""}
         ${collapsed ? "" : rootControlsHtml(root.path)}
@@ -1608,6 +1608,9 @@
       }
       reconcileAutoStates(backendStates);
       renderScan(true);
+      if (stats.truncated) {
+        toast("扫描达到绝对保护上限（100000 个文件），超出部分未扫描；请拆分目录后分批扫描", true);
+      }
       loadStatus().catch(() => {});
       if (state.autoStats && state.autoStats.groups) {
         toast(`自动整理：成功 ${state.autoStats.ok} 组，跳过 ${state.autoStats.skipped + state.autoStats.failed} 组，改名 ${state.autoStats.renamed} 项，清理空目录 ${state.autoStats.cleaned}`);
@@ -1644,7 +1647,7 @@
       const discovered = task.discovered || 0;
       const stageText = task.status === "running" && task.scanStage ? activityText(task.scanStage) : "";
       const currentName = task.status === "running" && task.currentFile ? basename(task.currentFile) : "";
-      const discoveredText = task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件` : "";
+      const discoveredText = task.status === "running" && !task.total && discovered ? ` · 已发现 ${discovered} 个文件${segmentText(task.done || 0, task.total)}` : "";
       const etaText = task.status === "running" && task.etaSeconds !== null && task.etaSeconds !== undefined ? ` · 剩余 ${fmtEta(task.etaSeconds)}` : "";
       const status = task.error ? "失败" : task.paused ? "已暂停" : task.status === "running" ? `扫描中${stageText ? " · " + stageText : ""}${currentName ? " · " + currentName : ""}${discoveredText}${etaText}` : task.status === "done" ? "完成" : task.status === "queued" ? `排队中${task.queuePosition ? ` · 第 ${task.queuePosition} 位` : ""}` : task.status;
       const statusNode = card.querySelector(".scan-root-status");
@@ -1660,7 +1663,7 @@
         pauseButton.textContent = task.paused ? "继续" : "暂停";
       }
       const meta = card.querySelector(".root-progress .progress-meta");
-      if (meta) meta.innerHTML = `<span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span>`;
+      if (meta) meta.innerHTML = `<span>${task.total ? `已处理 ${task.done || 0} / ${task.total} 个文件` : `已发现 ${discovered} 个文件${segmentText(task.done || 0, task.total)}`}</span><span>${task.total ? `${pct}%` : "枚举中"}</span>`;
       const alert = card.querySelector(".probe-alert");
       if (alert) {
         alert.textContent = task.alert || "";
@@ -2033,6 +2036,7 @@
             <span class="chip">结果<strong>${viewItems.length}</strong> 个文件</span>
             <span class="chip ok">已匹配<strong>${viewMatched}</strong> 个文件</span>
             ${viewFailed ? `<span class="chip warn">未匹配<strong>${viewFailed}</strong> 个文件</span>` : ""}
+            ${(state.scanTasks || []).some((t) => t.path === rootPath && t.result && t.result.stats && t.result.stats.truncated) ? `<span class="chip warn" title="扫描达到绝对保护上限（100000 个文件），超出部分未扫描；请拆分目录或分批扫描">已截断</span>` : ""}
           </div>
           <div class="inline-actions">
             <select data-scan-status-filter="${esc(rootPath)}" class="input short" aria-label="按待处理原因筛选">
@@ -2115,6 +2119,14 @@
   function displayDir(item) {
     const type = (item.match && item.match.media_type) || (item.release && item.release.media_type);
     return type === "tv" ? parentOfSeason(item.path) : dirname(item.path);
+  }
+
+  // 分段展示：扫描不再截断（全量流式），这里只用单段大小给用户一个
+  // 可感知的进度刻度（第 N 段），数据来自设置 max_scan_files。
+  function segmentText(done, total) {
+    if (total || !done) return "";
+    const seg = Math.max(1, Number((state.settings && state.settings.max_scan_files) || 5000));
+    return ` · 第 ${Math.floor((done - 1) / seg) + 1} 段`;
   }
 
   function activityText(stage) {
@@ -4045,6 +4057,7 @@
     $("#set-ffprobe-timeout").value = settings.ffprobe_timeout ?? 6;
     $("#set-scan-interval").value = settings.scan_interval ?? 3;
     $("#set-discover-batch").value = settings.discover_batch_size ?? 100;
+    $("#set-segment-size").value = settings.max_scan_files ?? 5000;
     $("#set-discover-pause").value = settings.discover_batch_pause ?? 3;
     $("#set-read-mb").value = settings.probe_read_mb;
     $("#set-read-mb-remote").value = Number.isFinite(Number(settings.probe_read_mb_remote)) && settings.probe_read_mb_remote != null
@@ -4092,6 +4105,7 @@
         ffprobe_timeout: Number($("#set-ffprobe-timeout").value),
         scan_interval: Number($("#set-scan-interval").value),
         discover_batch_size: Number($("#set-discover-batch").value),
+        max_scan_files: Number($("#set-segment-size").value),
         discover_batch_pause: Number($("#set-discover-pause").value),
         probe_read_mb: Number($("#set-read-mb").value),
         probe_read_mb_remote: parseProbeReadMbRemote($("#set-read-mb-remote").value),

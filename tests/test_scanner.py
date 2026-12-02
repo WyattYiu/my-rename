@@ -191,3 +191,25 @@ def test_scan_cd2_fires_group_done_immediately_when_probes_complete(monkeypatch,
     assert ("group", ("Show.S01E01.mkv", "Show.S01E02.mkv")) in events[:show_bound]
     # 收尾不重复触发
     assert sum(1 for e in events if e[0] == "group") == 2
+
+def test_scan_cd2_beyond_segment_size_not_truncated(monkeypatch, tmp_path: Path):
+    """回归：扫描不再在 max_scan_files（单段大小）处截断——
+    超过 5000 的目录全量枚举，所有文件进结果、无 truncated 标记。"""
+    root = "/115open/big"
+    entries = [
+        {"name": f"Big.Show.S01E{index:04d}.mkv", "path": f"{root}/Big.Show.S01E{index:04d}.mkv",
+         "is_dir": False, "size": 1000, "mtime": 1}
+        for index in range(1, 6001)
+    ]
+    monkeypatch.setattr("app.scanner.list_subfiles", lambda url, path, **kwargs: entries)
+    settings = Settings(str(tmp_path / "config.json"), {
+        "roots": [{"name": "big", "path": root}],
+        "concurrency": 1,
+        "scan_interval": 0,
+        "discover_batch_pause": 0,
+        "min_size_mb": 0,
+        "max_scan_files": 5000,
+    })
+    result = scan_cd2(root, settings, FakeProbe(), FakeTMDB(), fast=True)
+    assert len(result["items"]) == 6000
+    assert result["stats"]["truncated"] is False

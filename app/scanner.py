@@ -34,6 +34,11 @@ from .cd2_grpc import download_url, force_expire_dir_cache, list_subfiles
 
 log = logging.getLogger(__name__)
 
+# 绝对保护上限：扫描是全量流式处理（发现贯穿全程，组完成即回调），
+# 不再在默认单段大小（max_scan_files）处截断；只有达到这个规模才
+# 停止并明确提示，防止失控库拖垮内存。
+HARD_SCAN_MAX_FILES = 100_000
+
 
 @dataclass
 class FileEntry:
@@ -82,7 +87,9 @@ def collect_files(
     files: list[FileEntry] = []
     truncated = False
     stack = [root]
-    max_files = int(settings.data["max_scan_files"])
+    # 扫描不再在单段大小（max_scan_files）处截断：全量枚举，组完成即时交付；
+    # 仅在绝对上限处停止并标记 truncated。
+    max_files = HARD_SCAN_MAX_FILES
     while stack:
         _wait_if_paused(pause_event, cancel_event)
         if cancel_event is not None and cancel_event.is_set():
@@ -623,7 +630,9 @@ def scan_cd2(
     started = time.time()
     progress = progress or (lambda done, total, message: None)
     extensions = {str(ext).lower() for ext in settings.data["extensions"]}
-    max_files = int(settings.data["max_scan_files"])
+    # 发现不再在单段大小处截断（全量流式枚举，组完成即时交付）；
+    # 仅在绝对上限处停止并标记 truncated。
+    max_files = HARD_SCAN_MAX_FILES
     base = "/" + str(root_path or "/").strip("/")
 
     file_queue: queue.Queue = queue.Queue()

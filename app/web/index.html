@@ -311,6 +311,9 @@
             <label class="field" title="目录枚举分批进行，每批之间暂停">
               <span>每批枚举文件数</span><input type="number" id="set-discover-batch" min="10" max="5000">
             </label>
+            <label class="field" title="扫描不再在单段大小处截断：全量枚举，组完成即时进待处理；此数字仅用于「第 N 段」进度刻度，达到绝对上限 100000 才停止">
+              <span>单段刻度（进度展示）</span><input type="number" id="set-segment-size" min="1000" max="100000" step="1000">
+            </label>
             <label class="field" title="两批目录枚举之间的休息时间，给网盘喘息">
               <span>每批暂停（秒）</span><input type="number" id="set-discover-pause" min="0" max="120" step="0.5">
             </label>
