@@ -992,7 +992,11 @@
       const statusFilter = event.target.closest("[data-scan-status-filter]");
       if (statusFilter) {
         state.scanStatusFilters.set(statusFilter.dataset.scanStatusFilter, statusFilter.value);
-        state.scanPages.delete(statusFilter.dataset.scanStatusFilter);
+        // pageKey 是 root|tab|category 组合，需按前缀清理，否则翻页残留
+        const prefix = `${statusFilter.dataset.scanStatusFilter}|`;
+        for (const key of Array.from(state.scanPages.keys())) {
+          if (key.startsWith(prefix)) state.scanPages.delete(key);
+        }
         renderItems();
         return;
       }
@@ -2166,14 +2170,16 @@
 
   // 一季内若存在多个版本签名，按版本拆子组渲染：每个版本有自己的徽标与
   // 「匹配本版本」入口，手动补全只作用于该版本，避免跨版本覆盖。
-  function renderSeasonFiles(id, season, seasonItems, alt, rootExpand) {
+  function renderSeasonFiles(id, key, season, seasonItems, alt, rootExpand) {
     const versions = versionGroups(seasonItems);
     if (versions.size <= 1) return seasonItems.map((item) => fileRow(item, true, alt)).join("");
     let html = "";
     let index = 0;
     for (const [vk, items] of versions) {
       index += 1;
-      const versionId = `${id}:s${season}:v${index}`;
+      // 展开状态用稳定组键（dir:/tmdb:），位置性 id（g0/g1）在切 tab、
+      // 翻页、筛选后会指向别的组，导致展开状态错乱。
+      const versionId = `${key}:s${season}:v${index}`;
       const vCollapsed = !state.expandedSeasons.has(versionId);
       const rep = items.find((i) => i.media) || items[0];
       const rv = (rep.media || {}).video || {};
@@ -2322,7 +2328,8 @@
     if (!collapsed) {
       if (isTv) {
         for (const [season, seasonItems] of orderedSeasons) {
-          const seasonId = `${id}:s${season}`;
+          // 展开状态用稳定组键：与组头徽标/数据键一致，跨渲染稳定
+          const seasonId = `${key}:s${season}`;
           const rootExpand = state.expandAllByRoot.get(rootPath) || "";
           const seasonCollapsed = !state.expandedSeasons.has(seasonId);
           const label = season >= 0 ? `Season ${season}` : "未分季";
@@ -2338,7 +2345,7 @@
               </span>
             </td>
           </tr>`;
-          if (!seasonCollapsed) fileRows += renderSeasonFiles(id, season, seasonItems, alt, rootExpand);
+          if (!seasonCollapsed) fileRows += renderSeasonFiles(id, key, season, seasonItems, alt, rootExpand);
         }
       } else {
         fileRows = group.map((item) => fileRow(item, false, alt, true)).join("");

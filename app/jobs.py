@@ -69,6 +69,9 @@ class Job:
     # 扫描收尾后 queue worker 即将退出，此后不再接受入队：
     # 否则条目无人消费，文件永久卡「已确认待整理」。
     queue_closed: bool = False
+    # 已被整理成功移走的源路径：扫描线程的 on_group_done 用它把已手动
+    # 整理过的文件从整组闸门剔除；/api/groups/apply 成功后同步写入。
+    processed_paths: set = field(default_factory=set)
     paused: bool = False
     alert: str = ""
     pause_event: threading.Event = field(default_factory=threading.Event)

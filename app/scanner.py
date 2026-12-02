@@ -638,10 +638,15 @@ def scan_cd2(
     file_queue: queue.Queue = queue.Queue()
     stop_marker = object()
     discovery = {"count": 0, "truncated": False, "error": None}
+    # 每个组键当前仍在枚举中的目录数：跨季组（Show 根 + Season x）的
+    # 根文件先入队时不能触发组完成，否则后续每消费一个 Season 文件
+    # 都会重触发一次组回调（批次拆碎、版本标签丢失、done 组被翻回错误态）。
+    open_dirs: dict[str, int] = {}
     group_totals: dict[str, int] = {}
 
     def discover():
         stack = [base]
+        open_dirs[_group_dir(base)] = open_dirs.get(_group_dir(base), 0) + 1
         dir_count = 0
         try:
             while stack:
@@ -690,6 +695,7 @@ def scan_cd2(
                     if entry["is_dir"]:
                         if not _skip_dir(entry["name"], settings):
                             stack.append(entry["path"])
+                            open_dirs[_group_dir(entry["path"])] = open_dirs.get(_group_dir(entry["path"]), 0) + 1
                         continue
                     _, ext = os.path.splitext(entry["name"])
                     if ext.lower() not in extensions:
@@ -719,6 +725,8 @@ def scan_cd2(
                         break
                 if discovery["truncated"]:
                     break
+                gk = _group_dir(current)
+                open_dirs[gk] = max(0, open_dirs.get(gk, 0) - 1)
         finally:
             file_queue.put(stop_marker)
 
@@ -732,6 +740,28 @@ def scan_cd2(
     # 回调，不再攒到整个扫描结束（否则数千文件的 CD2 扫描中，早完成的组
     # 会一直卡在「扫描识别中」，不进待处理也不触发整理）。
     group_fired: dict[str, int] = {}
+    def _fire_ready_groups():
+        """触发所有已满足「文件齐 + 目录闭合」的组。跨季组必须等其全部
+        子目录枚举完毕（open_dirs 归零），否则根文件先齐时会提前触发，
+        之后每消费一个 Season 文件都重触发一次：批次拆碎、版本标签丢失、
+        已 done 的组被翻回错误态。"""
+        if on_group_done is None:
+            return
+        for key, expected in list(group_totals.items()):
+            done_count = group_done.get(key, 0)
+            if (not expected or done_count < expected
+                    or group_fired.get(key) == done_count
+                    or open_dirs.get(key, 0) > 0):
+                continue
+            group = groups.get(key) or []
+            if not group:
+                continue
+            group_fired[key] = done_count
+            try:
+                on_group_done(group)
+            except Exception:
+                log.exception("scan group callback failed")
+
     stats = {
         "total": 0, "probed": 0, "probe_failed": 0, "matched": 0,
         "needs_review": 0, "errors": 0, "match_failed": 0,
@@ -834,6 +864,9 @@ def scan_cd2(
             if not pending:
                 if stop:
                     break
+                # 空闲等待期间也可能有组已完成（最后一批文件消费完时
+                # 发现线程尚未闭合目录）：补检一次组完成。
+                _fire_ready_groups()
                 continue
             entry, future = pending.popleft()
             media, error, error_kind = future.result()
@@ -907,17 +940,7 @@ def scan_cd2(
             if group_key not in groups:
                 group_order.append(group_key)
             groups.setdefault(group_key, []).append(item)
-            expected = group_totals.get(group_key, 0)
-            if (on_group_done is not None and expected
-                    and group_done[group_key] >= expected
-                    and group_fired.get(group_key) != group_done[group_key]):
-                # 扫描中再次发现同组文件时计数变化，允许重新触发一次，
-                # 避免后到的文件被永久留在 probing。
-                group_fired[group_key] = group_done[group_key]
-                try:
-                    on_group_done(groups[group_key])
-                except Exception:
-                    log.exception("scan group callback failed")
+            _fire_ready_groups()
             processed += 1
             progress(
                 processed,

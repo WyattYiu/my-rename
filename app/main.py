@@ -748,6 +748,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             # probe cache either, so the new pass cannot reuse old results.
             db.delete_probe_cache_prefix(root_path)
         native = bool(settings.data.get("cd2_native", True)) or not os.path.isdir(root_path)
+        if payload.auto_organize and payload.fast:
+            # 快速模式不做扫描探测，整理闸门/计划会在 build_plan 里对每个
+            # 文件串行重新探测（更慢且无并发池/退避保护）。自动整理强制
+            # 全量探测，前端提示语音也已说明。
+            payload.fast = False
         mode_value = "organize" if payload.mode == "organize" else "inplace"
         scan_prefs = settings.data.setdefault("scan_prefs", {})
         scan_prefs[root_path] = {
@@ -829,7 +834,15 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 f" / 远程单次读取 {int(snapshot.data.get('probe_read_mb_remote', 24))}MB"
                 f" / ffprobe超时 {float(snapshot.data.get('ffprobe_timeout', 10)):g}s",
             )
-            processed_paths: set[str] = set()
+            # 等 endpoint 把 job 挂到 job_holder（毫秒级），把已整理集合
+            # 挂到 Job 上，供手动整理路径同步写入。
+            job0 = job_holder.get("job")
+            for _ in range(200):
+                if job0 is not None:
+                    break
+                time.sleep(0.01)
+                job0 = job_holder.get("job")
+            processed_paths = job0.processed_paths if job0 is not None else set()
             # 改名成功后按源路径记录新文件名/解析结果，供扫描收尾时刷新
             # result.items——否则已整理条目仍带旧 release/proposed，手动补全
             # 的片源（如 WEB-DL）徽标在刷新/重扫后会丢失。
@@ -845,6 +858,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             group_overrides: dict[str, dict] = {}
             group_items_store: dict[str, list] = {}
             done_groups: set[str] = set()
+            # 正在执行整理计划的组：on_group_done 看到占用时不并发执行，
+            # 改为把整组排回队列由 worker 续处理。
+            in_flight_groups: set[str] = set()
 
             def group_requests(group_items, override=None):
                 # All files participate (even unmatched ones): a group only
@@ -873,6 +889,17 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             def process_requests(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
                 """partial=True: 手动队列只提交了组内部分文件——只更新这些
                 文件的状态，不覆写整组（整组的判定留给 on_group_done）。"""
+                # 登记执行中：on_group_done（扫描线程）据此避开并发整理。
+                # group_lock 是 RLock，同线程重入安全。
+                with group_lock:
+                    in_flight_groups.add(group_key)
+                try:
+                    return _process_requests_inner(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, partial=partial)
+                finally:
+                    with group_lock:
+                        in_flight_groups.discard(group_key)
+
+            def _process_requests_inner(requests, total, group_key, worker_runner, worker_tmdb, stats_lock, *, partial=False):
                 job = job_holder.get("job")
                 if job is not None and job.status in ("queued", "running"):
                     job.scan_stage = "organizing"
@@ -1156,6 +1183,19 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     done_groups.add(group_key)
                     group_items_store[group_key] = group_items
                     override_map = dict(group_overrides.pop(group_key, None) or {})
+                    # 组正在被 worker 整理：不并发 process_requests（会双写
+                    # apply、状态互相覆盖），改为把整组作为迟到条目排回队列，
+                    # worker 完成当前批次后按 done 分支续处理。
+                    worker_busy = group_key in in_flight_groups
+                if worker_busy:
+                    with queue_lock:
+                        if len(manual_queue) < 50:
+                            manual_queue.append({
+                                "key": group_key,
+                                "items": [i.to_dict() if hasattr(i, "to_dict") else i for i in group_items],
+                                "defer": False,
+                            })
+                    return
                 # 合并尚未被 worker 取走的同目录 defer 条目（多版本时可能有多批）。
                 with queue_lock:
                     kept = []
@@ -1184,6 +1224,18 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         auto_states[group_key] = {"status": "done", "total": len(group_items)}
                         for item in group_items:
                             item_states[item.path] = "done"
+                    return
+                with stats_lock:
+                    prior_status = (auto_states.get(group_key) or {}).get("status")
+                if prior_status in ("done", "skipped"):
+                    # 组已整理完成，随后又到达同组新文件（跨季目录闭合
+                    # 后迟到）：只整理剩余文件（partial），绝不在闸门里
+                    # 把已 done 的组翻回 probe_error/review。
+                    requests = []
+                    for item in remaining:
+                        requests.extend(group_requests([item], override_map.get(item.path)))
+                    if requests:
+                        process_requests(requests, len(remaining), group_key, runner, tmdb, stats_lock, partial=True)
                     return
                 if not payload.auto_organize:
                     auto_states[group_key] = {"status": "recognized", "total": len(group_items)}
@@ -1252,7 +1304,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     scan_finished.set()
                     job = job_holder.get("job")
                     if job is not None:
-                        job.queue_closed = True
+                        with jobs.lock:
+                            job.queue_closed = True
                     if queue_worker is not None:
                         queue_worker.join()
                     # Keep auto-organized items in the result so the UI can show
@@ -1276,7 +1329,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 scan_finished.set()
                 job = job_holder.get("job")
                 if job is not None:
-                    job.queue_closed = True
+                    with jobs.lock:
+                        job.queue_closed = True
                 if queue_worker is not None:
                     queue_worker.join(timeout=300)
                 job = job_holder.get("job")
@@ -1466,6 +1520,30 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             publish(status="error", done=0, total=len(ok_ops), current="")
             raise
         publish(status="done", done=len(ok_ops), total=len(ok_ops), current="")
+        # 手动整理成功的源文件同步进运行中扫描任务的 processed_paths：
+        # 否则组完成时这些文件被判「源缺失」，整组永久卡「待补全」。
+        renamed_sources = {
+            entry.get("source") for entry in result.get("results") or []
+            if entry.get("result") == "renamed" and entry.get("source")
+        }
+        if renamed_sources:
+            with jobs.lock:
+                lives = list(jobs.jobs.values())
+            for live in lives:
+                if live.kind != "scan" or live.status not in ("queued", "running"):
+                    continue
+                meta = live.meta or {}
+                if not meta.get("auto") or live.processed_paths is None:
+                    continue
+                scan_root_path = str(meta.get("root") or "")
+                if not scan_root_path:
+                    continue
+                hits = [src for src in renamed_sources if src.startswith(scan_root_path)]
+                if not hits:
+                    continue
+                for src in hits:
+                    live.processed_paths.add(src)
+                    live.item_states[src] = "done"
         return {"ok": True, "result": result}
 
     @app.get("/api/apply-progress/{progress_id}")

@@ -274,13 +274,13 @@ test('multi versions nest inside the same season and use backend-compatible keys
   assert.equal((html.match(/class="group-file season-file/g) || []).length, 0,
     '组展开不直接展示到末级文件');
   // 展开季 = 第二层：版本子组可见，文件仍折叠
-  app.state.expandedSeasons.add('g0:s1');
+  app.state.expandedSeasons.add('tmdb:123:s1');
   const seasonHtml = app.groupHtml('g0', 'tmdb:123', [a, b]);
   assert.equal((seasonHtml.match(/class="season-head version-head"/g) || []).length, 2);
   assert.equal((seasonHtml.match(/class="group-file season-file version-file/g) || []).length, 0);
   // 展开版本 = 末级：文件可见
-  app.state.expandedSeasons.add('g0:s1:v1');
-  app.state.expandedSeasons.add('g0:s1:v2');
+  app.state.expandedSeasons.add('tmdb:123:s1:v1');
+  app.state.expandedSeasons.add('tmdb:123:s1:v2');
   const expandedHtml = app.groupHtml('g0', 'tmdb:123', [a, b]);
   assert.equal((expandedHtml.match(/class="group-file season-file version-file/g) || []).length, 2);
 });
@@ -289,7 +289,7 @@ test('single-version seasons stay flat and version selection honors edited seaso
   const { app } = loadApp();
   const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
   const b = item('/lib/Show.S01E02.WEB-DL.mkv', 'WEB-DL', 1, 2);
-  const flat = app.renderSeasonFiles('g0', 1, [a, b], false, '');
+  const flat = app.renderSeasonFiles("g0", "dir:/lib", 1, [a, b], false, "");
   assert.equal(flat.includes('version-head'), false);
 
   app.state.overrides.set(a.path, { season: 2 });
