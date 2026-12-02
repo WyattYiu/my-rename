@@ -153,7 +153,7 @@ test('show matching exposes technical fields and organize hides TMDB editing onl
   prepareMatch(app, 'show', items);
   assert.equal(element('match-manual-fields').classList.contains('hidden'), false);
   assert.equal(element('match-query-search').classList.contains('hidden'), false);
-  assert.match(element('match-manual-hint').textContent, /其他版本字段保持原值/);
+  assert.match(element('match-manual-hint').textContent, /未改动的字段各文件保留原值/);
 
   app.state.matchScope = 'organize';
   app.state.matchGroupPaths = items.map((entry) => entry.path);

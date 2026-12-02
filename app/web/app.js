@@ -2177,6 +2177,11 @@
   function renderSeasonFiles(id, key, season, seasonItems, alt, rootExpand) {
     const versions = versionGroups(seasonItems);
     if (versions.size <= 1) return seasonItems.map((item) => fileRow(item, true, alt)).join("");
+    // 版本拆分键 = 片源|分辨率|编码|HDR|帧率（文件名解析 hint）。
+    // 徽标必须直接展示这些分量并高亮差异：否则两个版本可能只差在
+    // 片源 hint，而探测徽标完全一样，用户看不出区别。
+    const versionComps = Array.from(versions.keys()).map((vk) => vk.split("|"));
+    const firstComps = versionComps[0] || [];
     let html = "";
     let index = 0;
     for (const [vk, items] of versions) {
@@ -2185,24 +2190,19 @@
       // 翻页、筛选后会指向别的组，导致展开状态错乱。
       const versionId = `${key}:s${season}:v${index}`;
       const vCollapsed = !state.expandedSeasons.has(versionId);
-      const rep = items.find((i) => i.media) || items[0];
-      const rv = (rep.media || {}).video || {};
-      const rh = rv.hdr || {};
-      const rr = rep.release || {};
-      const tags = [
-        effectiveSource(rep) || sourceLabel(rr),
-        rv.resolution || rr.resolution_hint,
-        rv.codec_short || rv.codec || rr.video_codec_hint,
-        rh.display || rh.label || (rr.hdr_hints || []).join("."),
-        rv.bit_depth ? `${rv.bit_depth}bit` : "",
-        fpsTag(rv.fps_text || rv.fps) || (rr.fps_hint ? `${rr.fps_hint}fps` : ""),
-      ].filter(Boolean);
+      const comps = vk.split("|");
+      const tags = comps
+        .map((c, i) => c ? { text: c, diff: c !== firstComps[i] } : null)
+        .filter(Boolean);
+      const tagHtml = tags.length
+        ? tags.map((t) => `<span class="badge${t.diff ? " diff" : ""}" title="版本拆分字段${t.diff ? "（与版本 1 不同）" : ""}">${esc(t.text)}</span>`).join("")
+        : `<span class="badge">默认版本</span>`;
       html += `<tr class="season-head version-head" data-season-id="${esc(versionId)}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
         <td colspan="8">
           <button class="season-toggle" data-season-toggle="${esc(versionId)}">${vCollapsed ? "▸" : "▾"} 版本 ${index}</button>
           <input type="checkbox" data-season-select aria-label="选择版本 ${index}" class="season-check"${items.every(itemOrganized) ? " disabled" : ""}>
           <span class="badge group-file-count">${items.length} 个文件</span>
-          ${tags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}
+          ${tagHtml}
           <span class="season-actions">
             <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}"${items.every(itemOrganized) ? " disabled" : ""}>匹配本版本</button>
             <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">信息</button>
@@ -2448,7 +2448,31 @@
     select.value = value;
   }
 
-  function fillManualFields(manual, item) {
+  // 匹配弹窗「本次将覆盖哪些字段」实时摘要 + 混合字段提示。
+  function updateMatchDirtySummary() {
+    const box = $("#match-dirty-summary");
+    if (!box) return;
+    const initial = state.matchManualInitial || {};
+    const labels = [];
+    for (const [id, key] of MANUAL_FIELDS) {
+      const el = $("#" + id);
+      if (!el) continue;
+      const changed = el.value.trim() !== String(initial[key] || "");
+      el.classList.toggle("dirty", changed);
+      if (changed) {
+        const field = el.closest(".field");
+        const labelEl = field && typeof field.querySelector === "function" ? field.querySelector("span") : null;
+        labels.push(labelEl ? (labelEl.dataset.baseLabel || labelEl.textContent) : key);
+      }
+    }
+    const scopeSize = (state.matchGroupPaths || (state.matchPath ? [state.matchPath] : [])).length;
+    box.hidden = !labels.length && scopeSize <= 1;
+    box.textContent = labels.length
+      ? `本次将只覆盖：${labels.join("、")}（应用到范围内全部文件；未列出的字段各文件保留原值）`
+      : "未修改技术字段——只保存匹配信息，不改任何文件的技术字段";
+  }
+
+  function fillManualFields(manual, item, targets = null) {
     const release = (item && item.release) || {};
     const media = (item && item.media) || {};
     const video = media.video || {};
@@ -2463,10 +2487,42 @@
       fps_tag: fpsTag(video.fps_text || video.fps),
       audio: best.label || "",
     };
+    // 多文件范围（整剧/整季/多版本）：逐字段检测范围内各文件的实际值是否
+    // 一致。不一致的字段标注「混合」，初始值置空——不改动就不会覆盖，
+    // 消除“预填代表值看起来像要全量覆盖”的误导。
+    const mixed = new Set();
+    if (targets && targets.length > 1) {
+      for (const [id, key] of MANUAL_FIELDS) {
+        const values = new Set();
+        for (const path of targets) {
+          const row = itemAt(path) || {};
+          const rv = (row.release || {});
+          const md = (row.media || {});
+          const vd = md.video || {};
+          const hd = vd.hdr || {};
+          const au = (md.audios || [])[md.best_audio_index] || (md.audios || [])[0] || {};
+          const own = (state.overrides.get(path) || {}).manual || {};
+          const value = own[key] || ({
+            source: sourceLabel(rv),
+            resolution: vd.resolution || "",
+            video_codec_short: vd.codec_short || vd.codec || "",
+            hdr: hd.label || hd.display || (md.video ? "SDR" : ""),
+            bit_depth_tag: vd.bit_depth ? `${vd.bit_depth}bit` : "",
+            fps_tag: fpsTag(vd.fps_text || vd.fps),
+            audio: au.label || "",
+          })[key] || "";
+          values.add(String(value));
+        }
+        if (values.size > 1) mixed.add(key);
+      }
+    }
+    state.matchMixed = mixed;
     state.matchAuto = auto;
     state.matchManualInitial = {};
     for (const [id, key] of MANUAL_FIELDS) {
-      const value = (manual && manual[key]) || auto[key] || "";
+      const field = $("#" + id).closest(".field");
+      const isMixed = mixed.has(key);
+      const value = isMixed ? "" : ((manual && manual[key]) || auto[key] || "");
       if (id === "match-audio") {
         $("#" + id).value = value;
       } else if (value) {
@@ -2474,8 +2530,19 @@
       } else {
         $("#" + id).value = "";
       }
+      if (field) {
+        field.classList.toggle("mixed", isMixed);
+        const labelEl = typeof field.querySelector === "function" ? field.querySelector("span") : null;
+        const baseLabel = labelEl ? labelEl.dataset.baseLabel || labelEl.textContent : "";
+        if (labelEl) {
+          labelEl.dataset.baseLabel = baseLabel.replace(/（混合·保留原值）$/, "");
+          labelEl.textContent = isMixed ? `${labelEl.dataset.baseLabel}（混合·保留原值）` : labelEl.dataset.baseLabel;
+        }
+      }
       state.matchManualInitial[key] = $("#" + id).value;
+      $("#" + id).classList.remove("dirty");
     }
+    updateMatchDirtySummary();
   }
 
   // Only controls the user actually changed become a group-wide edit. This keeps
@@ -2545,10 +2612,10 @@
     $("#match-manual-title").textContent = organizeScope ? "整理必要字段" : "手动补全必要字段";
     $("#match-manual-hint").textContent = organizeScope
       ? "保持当前 TMDB 匹配；仅应用本次修改的字段"
-      : (showScope || seasonScope)
-        ? "仅应用本次修改的字段，其他版本字段保持原值"
+      : (showScope || seasonScope || versionScope)
+        ? "只有你改动过的字段才会覆盖到范围内所有文件；未改动的字段各文件保留原值（标注「混合」的字段各文件本就不一致）"
         : "留空使用自动识别";
-    fillManualFields(override.manual || {}, item);
+    fillManualFields(override.manual || {}, item, state.matchGroupPaths || [path]);
     $("#match-results").innerHTML = "";
     $("#match-results").classList.toggle("hidden", organizeScope);
     const selected = $("#match-selected");
@@ -2559,6 +2626,11 @@
     $("#btn-match-clear").classList.toggle("hidden", organizeScope);
     $("#btn-match-save").textContent = organizeScope ? "生成整理预览" : "使用此匹配";
     $("#match-modal").showModal();
+    if (!state.matchDirtyBound) {
+      state.matchDirtyBound = true;
+      $("#match-manual-fields").addEventListener("change", updateMatchDirtySummary);
+      $("#match-manual-fields").addEventListener("input", updateMatchDirtySummary);
+    }
     if (organizeScope) return;
     if (state.status && state.status.settings.tmdb_configured) searchMatch();
     else $("#match-results").innerHTML = `<div class="hint">未配置 TMDB Token，可以在设置里填写，或直接手动覆盖标题与季集。</div>`;

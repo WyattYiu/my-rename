@@ -1200,3 +1200,10 @@ button:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-v
     scroll-behavior: auto !important;
   }
 }
+
+/* 匹配弹窗：改动字段高亮 + 混合字段标注 */
+#match-manual-fields .field.mixed > span { color: var(--gold); }
+#match-manual-fields select.dirty,
+#match-manual-fields input.dirty { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(94, 234, 212, .25); }
+#match-dirty-summary { color: var(--accent); margin-top: 8px; }
+.badge.diff { color: var(--accent); border-color: rgba(94, 234, 212, .4); }
