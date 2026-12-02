@@ -886,11 +886,26 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         }
                     for request in requests:
                         item_states[request["path"]] = "organizing"
-                plan_data = (
-                    build_plan_cd2(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
-                    if native else
-                    build_plan(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
-                )
+                try:
+                    plan_data = (
+                        build_plan_cd2(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
+                        if native else
+                        build_plan(requests, snapshot, db, worker_runner, worker_tmdb, target_root=payload.target_root)
+                    )
+                except Exception as exc:
+                    # build_plan 不在 apply_plan 的保护内：CD2 网络抖动/
+                    # 认证异常若逃逸，会杀死队列 worker，剩余条目永久卡
+                    # queued。归组为 error，worker 继续消费后续条目。
+                    with stats_lock:
+                        auto_stats["failed"] += 1
+                        auto_states[group_key] = {"status": "error", "total": total}
+                        for request in requests:
+                            item_states[request["path"]] = "error"
+                    log.exception("auto group plan failed: %s", group_key)
+                    job = job_holder.get("job")
+                    if job is not None:
+                        job.alert = f"整理计划生成失败（{posixpath.basename(group_key) or group_key}）：{exc}；可稍后重试"
+                    return
                 summary = plan_data.get("summary", {})
                 if int(summary.get("files", 0)) < total:
                     with stats_lock:
@@ -1108,11 +1123,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                 requests.extend(group_requests([item], own))
                             if not requests:
                                 continue
-                            process_requests(
-                                requests, len(requests), key,
-                                worker_runner, worker_tmdb, stats_lock,
-                                partial=True,
-                            )
+                            try:
+                                process_requests(
+                                    requests, len(requests), key,
+                                    worker_runner, worker_tmdb, stats_lock,
+                                    partial=True,
+                                )
+                            except Exception:
+                                # 兑底：任何未预料的异常不允许杀死 worker——
+                                # 否则剩余条目永久卡「已确认待整理」。归组为
+                                # error，循环继续消费后续条目。
+                                log.exception("queue entry failed: %s", key)
+                                with stats_lock:
+                                    auto_states[key] = {"status": "error", "total": len(requests)}
+                                    for request in requests:
+                                        item_states[request["path"]] = "error"
                             continue
                         if cancel_event.is_set():
                             break
