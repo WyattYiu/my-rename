@@ -1134,9 +1134,12 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                             own = dict(override)
                                             own["manual"] = (item.get("manual") or {}) if isinstance(item, dict) else {}
                                             per_path[path] = own
-                                with stats_lock:
-                                    auto_states[key] = {"status": "queued", "total": len(entry["items"])}
-                                continue
+                                    # 仅 defer 且组未闭合的条目在此跳过（等待
+                                    # on_group_done 合并整组）；其余条目必须
+                                    # 落入下方消费分支，否则永久卡「已确认待整理」。
+                                    with stats_lock:
+                                        auto_states[key] = {"status": "queued", "total": len(entry["items"])}
+                                    continue
                             if done:
                                 with stats_lock:
                                     status = (auto_states.get(key) or {}).get("status")
@@ -1165,10 +1168,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                             if not requests:
                                 continue
                             try:
+                                # partial=False：本分支消费的是完整待整理批次
+                                # （迟到已 done 的批次在上面已 continue）。组级
+                                # 状态必须由这里流转（organizing→done/incomplete/
+                                # error），否则徽标永久卡「已确认待整理」。
                                 process_requests(
                                     requests, len(requests), key,
                                     worker_runner, worker_tmdb, stats_lock,
-                                    partial=True,
+                                    partial=False,
                                 )
                             except Exception:
                                 # 兑底：任何未预料的异常不允许杀死 worker——
