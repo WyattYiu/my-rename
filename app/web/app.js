@@ -571,7 +571,6 @@
           <button type="button" class="${counts.searchMode === "fuzzy" ? "active" : ""}" data-root-search-mode="${esc(rootPath)}" data-value="fuzzy">模糊</button>
         </div>
         <button type="button" class="btn tiny ghost" data-root-expand="${esc(rootPath)}">${counts.expand === "closed" ? "全部展开" : "全部折叠"}</button>
-        <button type="button" class="btn tiny ghost" data-root-retry="${esc(rootPath)}" ${retryable && !state.reprobeBusy ? "" : "disabled"} title="仅重新探测网络异常或限流文件；永久错误请单独处理">仅重试可重试错误${retryable ? `（${retryable}）` : ""}</button>
       </div>
     </div>`;
   }
@@ -951,14 +950,6 @@
         state.scanSearchModeByRoot.set(rootPath, searchMode.dataset.value);
         state.scanPages.clear();
         renderStatus();
-        return;
-      }
-      const retryButton = event.target.closest("[data-root-retry]");
-      if (retryButton) {
-        const rootPath = retryButton.dataset.rootRetry;
-        const paths = (state.rootItems.get(rootPath) || [])
-          .filter((item) => retryableProbeError(item)).map((item) => item.path);
-        reprobePaths(paths).catch((error) => toast(error.message, true));
         return;
       }
       const expandButton = event.target.closest("[data-root-expand]");
@@ -2163,6 +2154,8 @@
     const autoState = state.autoStates[dirname(representative.path)] || null;
     // 跨季合并组覆盖多个目录：徽标状态按目录聚合，而不是只看第一集所在目录。
     const autoStatus = groupBackendStatuses(group).length ? groupStatusFor(group) : (autoState && autoState.status) || "";
+    // 组仍在探测/识别中：所有操作留到【待处理】解决，组头/季头只留「信息」。
+    const groupProbing = autoStatus === "probing" || groupBackendStatuses(group).includes("probing");
     let autoProgress = "";
     if (autoStatus === "probing" || autoStatus === "organizing") {
       // 进度按组内各目录的后端状态求和；优先取后端键（show 目录），
@@ -2230,10 +2223,10 @@
               <input type="checkbox" data-season-select aria-label="选择 ${esc(label)}" class="season-check"${seasonItems.every(itemOrganized) ? " disabled" : ""}>
               <span class="badge group-file-count">${seasonItems.length} 个文件</span>
               ${(versionsBySeason.get(season) || 1) > 1 ? `<span class="badge web">${versionsBySeason.get(season)} 版本</span>` : ""}
-              <span class="season-actions">
+              ${groupProbing ? "" : `<span class="season-actions">
                 <button class="btn tiny ghost" data-season-action="match" data-group-id="${id}" data-season="${season}"${seasonItems.every(itemOrganized) ? " disabled" : ""}>匹配本季</button>
                 <button class="btn tiny ghost" data-season-action="media" data-group-id="${id}" data-season="${season}">信息</button>
-              </span>
+              </span>`}
             </td>
           </tr>`;
           if (!seasonCollapsed) fileRows += renderSeasonFiles(id, key, season, seasonItems, alt, rootExpand);
@@ -2255,11 +2248,16 @@
             <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err" title="${esc(representative.error || state.itemIssues[representative.path] || "")}">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
-            ${missingRows.length ? `<button class="btn tiny ghost" data-group-action="reprobe-missing" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : `补探缺字段（${missingRows.length}）`}</button>` : ""}
-            ${group.some((item) => retryableProbeError(item)) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重试可恢复错误"}</button>` : ""}
-            <button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>
-            <button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>
-            <button class="btn tiny ghost" data-group-action="media">信息</button>
+            ${(function () {
+              if (groupProbing) return `<button class="btn tiny ghost" data-group-action="media">信息</button>`;
+              const buttons = [];
+              if (missingRows.length) buttons.push(`<button class="btn tiny ghost" data-group-action="reprobe-missing" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : `补探缺字段（${missingRows.length}）`}</button>`);
+              if (group.some((item) => retryableProbeError(item))) buttons.push(`<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重试可恢复错误"}</button>`);
+              buttons.push(`<button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>`);
+              buttons.push(`<button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>`);
+              buttons.push(`<button class="btn tiny ghost" data-group-action="media">信息</button>`);
+              return buttons.join("");
+            })()}
           </div>
         </div>
       </td>
