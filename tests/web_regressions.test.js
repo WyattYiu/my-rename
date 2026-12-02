@@ -88,7 +88,7 @@ function loadApp() {
     globalThis.__test = {
       state, versionKey, versionGroups, versionSummary, seasonVersionItems,
       renderSeasonFiles, groupHtml, mergeManualEdits, openMatch, saveMatch,
-      rebuildItemIndexes,
+      rebuildItemIndexes, clearRootScanState, toggleGroupCollapse,
       setHooks(hooks) {
         if (hooks.api) api = hooks.api;
         if (hooks.refreshProposedBatch) refreshProposedBatch = hooks.refreshProposedBatch;
@@ -312,4 +312,29 @@ test('version badges: fps gets suffix and diff fields highlight on every version
   // 相同字段不高亮
   assert.match(html, /<span class="badge" title="版本拆分字段">HDR10<\/span>/);
   assert.match(html, /<span class="badge" title="版本拆分字段">1080p<\/span>/);
+});
+
+test('rescan keeps manual match overrides (clearRootScanState must not delete them)', () => {
+  const { app } = loadApp();
+  const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
+  a.rootPath = '/lib';
+  app.state.items = [a];
+  app.state.overrides.set(a.path, { tmdb_id: 999, season: 2 });
+  app.clearRootScanState('/lib');
+  assert.equal(app.state.items.length, 0, 'scan results are cleared');
+  assert.equal(app.state.overrides.get(a.path)?.tmdb_id, 999,
+    'manual override must survive rescan');
+});
+
+test('toggle group inside expand-all mode collapses only the clicked group', () => {
+  const { app } = loadApp();
+  const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
+  const b = item('/lib/Show.S01E02.WEB-DL.mkv', 'WEB-DL', 1, 2);
+  app.state.rootGroups = new Map([['/lib', new Map([['k1', [a]], ['k2', [b]]])]]);
+  app.state.expandAllByRoot.set('/lib', 'open');
+  app.toggleGroupCollapse('k1', false, '/lib');
+  assert.equal(app.state.expandAllByRoot.has('/lib'), false, 'global expand mode exits');
+  assert.equal(app.state.collapsedGroups.has('k1'), true, 'clicked group collapses');
+  assert.equal(app.state.expandedGroups.has('k2'), true,
+    'other groups stay expanded instead of falling back to default collapsed');
 });

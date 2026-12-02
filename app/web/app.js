@@ -805,7 +805,12 @@
         cancelButton.textContent = "中断中…";
         api(`/api/jobs/${cancelButton.dataset.rootCancel}/cancel`, { method: "POST", body: {} })
           .then(() => { toast("已请求中断"); pollTasks(); })
-          .catch((error) => toast(error.message, true));
+          .catch((error) => {
+            toast(error.message, true);
+            // 中断请求失败要恢复按钮，否则只有等下一次渲染才能再点。
+            cancelButton.disabled = false;
+            cancelButton.textContent = "中断";
+          });
         return;
       }
       const collapseButton = event.target.closest("[data-root-collapse]");
@@ -1175,7 +1180,8 @@
     rebuildItemIndexes();
     for (const path of removed) {
       state.selected.delete(path);
-      deleteOverride(path);
+      // 手动匹配 override 保留：重新扫描不应该清掉用户设的 TMDB/季集/
+      // 技术字段——扫描只是重新识别，不是重置人工修正。
       state.reprobePaths.delete(path);
       if (state.itemIssues) delete state.itemIssues[path];
     }
@@ -1235,7 +1241,17 @@
     state.scanTasks = state.scanTasks.filter((entry) => entry.path !== path).concat(task);
     state.scanRunning = true;
     renderStatus();
-    if (schedulePoll) pollTasks();
+    if (schedulePoll) {
+      // 上一条轮询链还在 in-flight 时 pollTasks() 会被 pollBusy 挡掉：
+      // 此时轮询链发现 epoch 变了会直接退出，不再调度——必须补一条
+      // 延时链，否则没有任何轮询在跑，进度卡死。
+      if (state.pollBusy) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = setTimeout(pollTasks, 2000);
+      } else {
+        pollTasks();
+      }
+    }
   }
 
   async function startAllRoots(autoOrganize) {
@@ -1482,7 +1498,12 @@
       state.autoStats = auto;
       state.items = items.filter((item) => !state.appliedPaths.has(item.path));
       rebuildItemIndexes();
-      state.selected.clear();
+      // 只清掉已不存在的文件的勾选；其它库勾选的文件（扫描结果里仍在）
+      // 不能被某个库扫描结束连带清空。
+      const livePaths = new Set(items.map((item) => item.path));
+      for (const p of Array.from(state.selected)) {
+        if (!livePaths.has(p)) state.selected.delete(p);
+      }
       for (const task of state.scanTasks) {
         if (state.scanTabsByRoot.get(task.path) !== "scanning") continue;
         const counts = rootScanCounts(task.path);
@@ -1505,7 +1526,7 @@
       if (state.autoStats && state.autoStats.groups && failureItems(currentItems).length) {
         showFailureModal(currentItems);
       }
-      if (currentTasks.some((task) => task.status !== "done")) {
+      if (currentTasks.some((task) => task.status === "error")) {
         toast("部分媒体库扫描失败，请查看任务列表", true);
       }
     } catch (error) {
@@ -2038,9 +2059,31 @@
     return true;
   }
 
+  // 组的自动折叠判定（与 groupHtml 内逻辑一致），供退出全局展开模式时
+  // 固化逐组状态使用。
+  function groupAutoCollapsed(group) {
+    const tv = groupMediaType(group) === "tv";
+    const representative = group.find((item) => item.match) || group[0];
+    const match = representative && representative.match;
+    const complete = group.every((item) => requiredMissing(item).length === 0);
+    return !!(tv && match && complete && (match.score || 0) >= 0.999);
+  }
+
   function toggleGroupCollapse(key, autoCollapsed, rootPath = "") {
-    state.expandAllByRoot.delete(rootPath);
-    if (groupCollapsed(key, autoCollapsed, rootPath)) {
+    // 先算目标状态再改任何状态：全局展开模式下被点的组是展开的，
+    // 点击意图是折叠它。
+    const wasCollapsed = groupCollapsed(key, autoCollapsed, rootPath);
+    if (state.expandAllByRoot.get(rootPath)) {
+      // 退出全局展开/折叠前，把其它组的当前可见状态固化成逐组状态：
+      // 否则它们回落到默认折叠，「全部展开」点一个组头会把其它组全收起。
+      for (const { key: gkey, group } of groupsForRoot(rootPath)) {
+        if (gkey === key) continue;
+        if (groupCollapsed(gkey, groupAutoCollapsed(group), rootPath)) state.collapsedGroups.add(gkey);
+        else state.expandedGroups.add(gkey);
+      }
+      state.expandAllByRoot.delete(rootPath);
+    }
+    if (wasCollapsed) {
       state.collapsedGroups.delete(key);
       state.expandedGroups.add(key);
     } else {
@@ -2508,8 +2551,8 @@
           : versionScope
             ? `单版本匹配 · ${editedTargetCount} 个文件`
             : "单文件匹配";
-    $("#match-season").value = override.season || release.season || "";
-    $("#match-episode").value = override.episode || release.episode || "";
+    $("#match-season").value = override.season != null ? override.season : (release.season != null ? release.season : "");
+    $("#match-episode").value = override.episode != null ? override.episode : (release.episode != null ? release.episode : "");
     $("#match-season").closest(".field").classList.toggle("hidden", showScope || organizeScope);
     $("#match-episode").closest(".field").classList.toggle("hidden", showScope || seasonScope || versionScope || organizeScope);
     $("#match-title-override").value = override.title || "";
@@ -3081,7 +3124,8 @@
       return;
     }
     const allPaths = allItems.map((item) => item.path);
-    state.selected = new Set(allPaths);
+    // 合并而非替换：对某组点「整理本组」不应该丢掉用户在别处勾选的文件。
+    for (const p of allPaths) state.selected.add(p);
     updateSelection();
     state.previewBusy = true;
     toast(`正在生成预览（${prepared.length} 组）…`);
