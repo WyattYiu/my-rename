@@ -190,3 +190,24 @@ def test_queue_group_uses_scan_group_key(tmp_path: Path):
         assert "/media/终极一班 (2005)" in job.auto_states
         assert season_dir not in job.auto_states
         assert job.manual_queue[0]["key"] == "/media/终极一班 (2005)"
+
+def test_queue_group_rejected_after_scan_finished(tmp_path: Path):
+    """扫描收尾后 queue worker 即将退出，入队必须 409，否则条目无人消费、
+    文件永久卡「已确认待整理」。"""
+    from app.jobs import Job
+
+    data = tmp_path / "data"
+    data.mkdir()
+    app = create_app(str(data))
+    with TestClient(app) as client:
+        job = Job(id="t-queue-closed", kind="scan", status="running", meta={"auto": True})
+        job.queue_closed = True
+        with app.state.jobs.lock:
+            app.state.jobs.jobs[job.id] = job
+
+        resp = client.post(
+            f"/api/jobs/{job.id}/queue",
+            json={"items": [{"path": "/media/movie/file.mkv", "mode": "inplace"}]},
+        )
+        assert resp.status_code == 409
+        assert "已结束" in resp.json()["detail"]

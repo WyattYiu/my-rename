@@ -25,12 +25,16 @@ class VersionedDict(dict):
     def __init__(self, *args, **kwargs) -> None:
         self.revision = 0
         self.versions: dict[str, int] = {}
+        # 扫描线程 / queue worker / on_group_done 写入，/partial 端点遍历读取，
+        # 跨线程无外部锁：内部加锁避免遍历期间 resize 崩溃。
+        self._lock = threading.RLock()
         super().__init__(*args, **kwargs)
 
     def __setitem__(self, key, value) -> None:
-        self.revision += 1
-        self.versions[str(key)] = self.revision
-        super().__setitem__(key, value)
+        with self._lock:
+            self.revision += 1
+            self.versions[str(key)] = self.revision
+            super().__setitem__(key, value)
 
     def update(self, *args, **kwargs) -> None:
         values = dict(*args, **kwargs)
@@ -38,12 +42,13 @@ class VersionedDict(dict):
             self[key] = value
 
     def changes_since(self, revision: int = 0) -> dict:
-        if revision <= 0:
-            return dict(self)
-        return {
-            key: value for key, value in self.items()
-            if self.versions.get(str(key), 0) > revision
-        }
+        with self._lock:
+            if revision <= 0:
+                return dict(self)
+            return {
+                key: value for key, value in list(self.items())
+                if self.versions.get(str(key), 0) > revision
+            }
 
 
 @dataclass
@@ -61,6 +66,9 @@ class Job:
     discovered: int = 0
     meta: dict = field(default_factory=dict)
     manual_queue: list = field(default_factory=list)
+    # 扫描收尾后 queue worker 即将退出，此后不再接受入队：
+    # 否则条目无人消费，文件永久卡「已确认待整理」。
+    queue_closed: bool = False
     paused: bool = False
     alert: str = ""
     pause_event: threading.Event = field(default_factory=threading.Event)

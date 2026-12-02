@@ -1010,16 +1010,30 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                             if manual_queue:
                                 entry = manual_queue.pop(0)
                         if entry is not None:
+                            # 取消后不再执行任何队列条目：恢复条目状态，避免
+                            # 取消瞬间仍改名/移动文件，或状态永久卡 queued。
+                            if cancel_event.is_set():
+                                with stats_lock:
+                                    for item in entry["items"]:
+                                        path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
+                                        if path and item_states.get(path) in ("queued", "organizing"):
+                                            item_states[path] = "recognized"
+                                    prior = auto_states.get(entry["key"]) or {}
+                                    if prior.get("status") in ("queued", "organizing"):
+                                        auto_states[entry["key"]] = {"status": "recognized", "total": prior.get("total") or len(entry["items"])}
+                                continue
                             key = entry["key"]
                             override = group_override(entry["items"])
+                            # done 判定与 defer 存放必须在同一把 group_lock 内：
+                            # 否则 on_group_done 在两步之间完成（pop overrides +
+                            # 合并 manual_queue），手动确认会丢失、组被误判 review。
                             with group_lock:
                                 done = key in done_groups
                                 stored = group_items_store.get(key)
-                            if entry.get("defer") and not done:
-                                # Remember the manual fields per submitted path so
-                                # on_group_done applies them only to that version
-                                # subgroup, not every episode of the directory.
-                                with group_lock:
+                                if entry.get("defer") and not done:
+                                    # Remember the manual fields per submitted path so
+                                    # on_group_done applies them only to that version
+                                    # subgroup, not every episode of the directory.
                                     per_path = group_overrides.setdefault(key, {})
                                     for item in entry["items"]:
                                         path = item.get("path") if isinstance(item, dict) else getattr(item, "path", None)
@@ -1176,6 +1190,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     )
                 if payload.auto_organize:
                     scan_finished.set()
+                    job = job_holder.get("job")
+                    if job is not None:
+                        job.queue_closed = True
                     if queue_worker is not None:
                         queue_worker.join()
                     # Keep auto-organized items in the result so the UI can show
@@ -1197,6 +1214,9 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 return result
             finally:
                 scan_finished.set()
+                job = job_holder.get("job")
+                if job is not None:
+                    job.queue_closed = True
                 if queue_worker is not None:
                     queue_worker.join(timeout=300)
                 job = job_holder.get("job")
@@ -1294,6 +1314,8 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             live = jobs.jobs.get(job_id)
             if live is None or live.status not in ("queued", "running"):
                 raise HTTPException(status_code=409, detail="扫描任务已结束，无法加入整理队列")
+            if live.queue_closed:
+                raise HTTPException(status_code=409, detail="扫描已结束，无法加入整理队列")
             if not (live.meta or {}).get("auto"):
                 raise HTTPException(status_code=409, detail="仅扫描任务不能加入整理队列")
             if len(live.manual_queue) >= 50:

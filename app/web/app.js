@@ -30,6 +30,7 @@
     scanEpoch: 0,
     forceRescan: new Set(),
     reprobeBusy: false,
+    pollBusy: false,
     previewBusy: false,
     scanSession: 0,
     planGroups: [],
@@ -1173,6 +1174,8 @@
         const row = groupBox.closest("tr");
         const group = state.groups.get(row.dataset.groupId) || [];
         group.forEach((item) => {
+          // 已整理文件行级勾选框是 disabled，组级全选保持一致，不把死路径选进来。
+          if (itemOrganized(item)) return;
           if (groupBox.checked) state.selected.add(item.path);
           else state.selected.delete(item.path);
         });
@@ -1390,6 +1393,7 @@
   }
 
   async function pollTasks() {
+    if (state.pollBusy) return; // 多个入口触发时只保留一条轮询链，避免并发重复请求。
     if (!isPageVisible()) {
       // 后台标签页暂停请求，5 秒后重试自身，保持调度链不断。
       clearTimeout(state.pollTimer);
@@ -1399,6 +1403,7 @@
     const epoch = state.scanEpoch;
     const running = state.scanTasks.filter((task) => ["queued", "running"].includes(task.status));
     let partialChanged = false;
+    state.pollBusy = true;
     try {
       await Promise.all(running.map(async (task) => {
         const job = await api(`/api/jobs/${task.jobId}`);
@@ -1606,9 +1611,17 @@
       }
     } catch (error) {
       if (epoch !== state.scanEpoch) return;
+      const stillRunning = state.scanTasks.some((task) => ["queued", "running"].includes(task.status));
+      if (stillRunning) {
+        // 瞬时网络错误：保留任务状态，5 秒后重试，不中断轮询链。
+        state.pollTimer = setTimeout(pollTasks, 5000);
+        return;
+      }
       state.scanRunning = false;
       reconcileAutoStates({});
       toast(error.message, true);
+    } finally {
+      state.pollBusy = false;
     }
   }
 
@@ -2673,10 +2686,9 @@
       state.reprobeBusy = false;
       state.reprobePaths.clear();
     }
-    const failedPaths = new Set(state.items.filter((item) => item.error).map((item) => dirname(item.path)));
-    for (const groupKey of Object.keys(state.autoStates || {})) {
-      if (!failedPaths.has(groupKey)) delete state.autoStates[groupKey];
-    }
+    // 不在这里清理 state.autoStates：整个删表会连带其他媒体库和
+    // backendDirKey（剧集根目录）键全部丢失。残留条目由扫描终态的
+    // reconcileAutoStates 统一对账。
     renderItems();
     if (failures.length) {
       const first = failures[0];
@@ -2696,9 +2708,11 @@
     const task = state.scanTasks.find((entry) =>
       entry.path === first.rootPath && ["queued", "running"].includes(entry.status));
     // 跨季合并组覆盖多个目录：按 dirname 拆分，每个目录单独提交一次队列请求。
+    // 跨季合并组：入队/标记必须用后端组键（Season 合并到剧集根目录），
+    // 否则本地 queued 键与后端 done 键并存，徽标卡在「已确认待整理」。
     const dirGroups = new Map();
     for (const path of paths) {
-      const dir = dirname(path);
+      const dir = backendDirKey(path);
       if (!dirGroups.has(dir)) dirGroups.set(dir, []);
       dirGroups.get(dir).push(path);
     }
@@ -2739,7 +2753,7 @@
       let queuedCount = 0;
       try {
         for (const [dir, dirPaths] of dirGroups) {
-          const dirItems = items.filter((item) => dirname(item.path) === dir);
+          const dirItems = items.filter((item) => backendDirKey(item.path) === dir);
           try {
             await api(`/api/jobs/${task.jobId}/queue`, { method: "POST", body: { items: dirItems, defer } });
             queuedCount += 1;
@@ -2884,7 +2898,7 @@
     }
     const preDirs = new Map();
     for (const target of editedTargets) {
-      const dir = dirname(target);
+      const dir = backendDirKey(target);
       preDirs.set(dir, (preDirs.get(dir) || 0) + 1);
     }
     for (const [dir, count] of preDirs) {
