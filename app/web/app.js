@@ -3505,10 +3505,11 @@
   // Keep this fingerprint aligned with naming.version_signature(). The backend
   // uses filename-parsed hints (not probe results or manual overrides) when it
   // creates per-version season folders, so the UI must nest files the same way.
+  // 片源不参与拆分（与后端 version_signature 一致）：WEB-DL/HDTV 混合
+  // 不拆版本，版本只按画质维度（分辨率/编码/HDR/帧率）区分。
   function versionKey(item) {
     const release = (item && item.release) || {};
     return [
-      release.source || "",
       release.resolution_hint || "",
       release.video_codec_hint || "",
       (release.hdr_hints || []).join(","),

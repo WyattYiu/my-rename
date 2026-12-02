@@ -501,9 +501,10 @@ def version_signature(parsed: ParsedRelease) -> str:
 
     Built from filename-parsed technical tags only (no probing), so it is
     available before any media read and stable across plan/scan passes.
+    片源不参与拆分：同一剧集的 WEB-DL/HDTV 混合不值得拆成两个版本子组，
+    版本只按画质维度（分辨率/编码/HDR/帧率）区分。
     """
     return "|".join([
-        parsed.source or "",
         parsed.resolution_hint or "",
         parsed.video_codec_hint or "",
         ",".join(parsed.hdr_hints or []),

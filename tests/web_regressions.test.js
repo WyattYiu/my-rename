@@ -256,7 +256,11 @@ test('manual edits can restore auto without clearing unrelated fields', () => {
 test('multi versions nest inside the same season and use backend-compatible keys', () => {
   const { app } = loadApp();
   const a = item('/lib/Show.S01E01.WEB-DL.mkv', 'WEB-DL');
-  const b = item('/lib/Show.S01E01.BluRay.mkv', 'BluRay');
+  const b = item('/lib/Show.S01E01.2160p.BluRay.mkv', 'BluRay');
+  b.release.resolution_hint = '2160p';
+  // 片源不参与版本拆分：仅 WEB-DL/BluRay 不同不拆版本
+  assert.equal(app.versionKey(item('/lib/x.WEB-DL.mkv', 'WEB-DL'), ),
+    app.versionKey(item('/lib/x.BluRay.mkv', 'BluRay')));
   assert.notEqual(app.versionKey(a), app.versionKey(b));
   const stableKey = app.versionKey(a);
   a.media.video.resolution = '2160p';
