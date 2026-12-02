@@ -263,11 +263,26 @@ test('multi versions nest inside the same season and use backend-compatible keys
   assert.equal(app.versionKey(a), stableKey, 'probe changes must not move files between release versions');
   assert.equal(app.versionSummary([a, b]).get(1), 2);
 
+  // 新交互：默认折叠；展开组只到版本子组一层；展开版本才见文件
+  app.state.expandedGroups.add('tmdb:123');
   const html = app.groupHtml('g0', 'tmdb:123', [a, b]);
   assert.match(html, /data-auto-collapsed="0"/);
   assert.match(html, /<span class="badge web">2 版本<\/span>/);
-  assert.equal((html.match(/class="season-head version-head"/g) || []).length, 2);
-  assert.equal((html.match(/class="group-file season-file version-file/g) || []).length, 2);
+  // 展开组 = 只展开一层：季头可见，版本子组与文件仍折叠
+  assert.equal((html.match(/class="season-head"(?! version-head)/g) || []).length, 1);
+  assert.equal((html.match(/class="season-head version-head"/g) || []).length, 0);
+  assert.equal((html.match(/class="group-file season-file/g) || []).length, 0,
+    '组展开不直接展示到末级文件');
+  // 展开季 = 第二层：版本子组可见，文件仍折叠
+  app.state.expandedSeasons.add('g0:s1');
+  const seasonHtml = app.groupHtml('g0', 'tmdb:123', [a, b]);
+  assert.equal((seasonHtml.match(/class="season-head version-head"/g) || []).length, 2);
+  assert.equal((seasonHtml.match(/class="group-file season-file version-file/g) || []).length, 0);
+  // 展开版本 = 末级：文件可见
+  app.state.expandedSeasons.add('g0:s1:v1');
+  app.state.expandedSeasons.add('g0:s1:v2');
+  const expandedHtml = app.groupHtml('g0', 'tmdb:123', [a, b]);
+  assert.equal((expandedHtml.match(/class="group-file season-file version-file/g) || []).length, 2);
 });
 
 test('single-version seasons stay flat and version selection honors edited season', () => {

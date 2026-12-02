@@ -59,6 +59,7 @@
     collapsedGroups: new Set(),
     expandedGroups: new Set(),
     collapsedSeasons: new Set(),
+    expandedSeasons: new Set(),
     collapsedRoots: new Set(),
     matchScope: "file",
     plan: null,
@@ -1098,8 +1099,8 @@
         const rootPath = seasonRow ? (seasonRow.closest("[data-root-results]")?.dataset.rootResults || "") : "";
         state.expandAllByRoot.delete(rootPath);
         const id = seasonToggle.dataset.seasonToggle;
-        if (state.collapsedSeasons.has(id)) state.collapsedSeasons.delete(id);
-        else state.collapsedSeasons.add(id);
+        if (state.expandedSeasons.has(id)) state.expandedSeasons.delete(id);
+        else state.expandedSeasons.add(id);
         renderItems();
         return;
       }
@@ -2146,7 +2147,9 @@
     if (expandMode === "closed") return true;
     if (state.expandedGroups.has(key)) return false;
     if (state.collapsedGroups.has(key)) return true;
-    return !!autoCollapsed;
+    // 默认全部折叠（含电影）：展开组只展示到季/版本子组一层，
+    // 文件仍收在季里，需要再点一次季才展开到末级。
+    return true;
   }
 
   function toggleGroupCollapse(key, autoCollapsed, rootPath = "") {
@@ -2171,9 +2174,7 @@
     for (const [vk, items] of versions) {
       index += 1;
       const versionId = `${id}:s${season}:v${index}`;
-      const vCollapsed = rootExpand === "closed" ? true
-        : rootExpand === "open" ? false
-        : state.collapsedSeasons.has(versionId);
+      const vCollapsed = !state.expandedSeasons.has(versionId);
       const rep = items.find((i) => i.media) || items[0];
       const rv = (rep.media || {}).video || {};
       const rh = rv.hdr || {};
@@ -2323,9 +2324,7 @@
         for (const [season, seasonItems] of orderedSeasons) {
           const seasonId = `${id}:s${season}`;
           const rootExpand = state.expandAllByRoot.get(rootPath) || "";
-          const seasonCollapsed = rootExpand === "closed" ? true
-            : rootExpand === "open" ? false
-            : state.collapsedSeasons.has(seasonId);
+          const seasonCollapsed = !state.expandedSeasons.has(seasonId);
           const label = season >= 0 ? `Season ${season}` : "未分季";
           fileRows += `<tr class="season-head" data-season-id="${seasonId}" data-group-id="${id}" data-season="${season}">
             <td colspan="8">
