@@ -1126,6 +1126,13 @@
               .catch((error) => toast(error.message, true));
             return;
           }
+          if (groupAction.dataset.groupAction === "reprobe-missing") {
+            const missingPaths = group
+              .filter((item) => requiredMissing(item).length)
+              .map((item) => item.path);
+            reprobePaths(missingPaths).catch((error) => toast(error.message, true));
+            return;
+          }
           if (groupAction.dataset.groupAction === "plan") {
             const activeScan = state.scanTasks.find((entry) =>
               entry.path === first.rootPath && ["queued", "running"].includes(entry.status));
@@ -2176,8 +2183,17 @@
     const year = match?.year || release.year || "";
     const isTv = (match?.media_type || release.media_type || "movie") === "tv";
     const type = categoryLabel(groupCategory(group));
-    const missingFields = Array.from(new Set(group.flatMap((item) => requiredMissing(item))));
-    const score = match ? (missingFields.length ? "字段缺失" : Math.round((match.score || 0) * 100) + "%") : "";
+    const missingRows = group
+      .map((item) => ({ item, missing: requiredMissing(item) }))
+      .filter((row) => row.missing.length);
+    const missingFields = Array.from(new Set(missingRows.flatMap((row) => row.missing)));
+    // 徽标只写字段名会让用户去检查代表集（信息完整）后困惑：
+    // 明确列出组内是哪几个文件缺什么字段。
+    const missingDetail = missingRows.length
+      ? `${missingFields.join("、")} —— 组内 ${missingRows.length} 个文件缺失：\n${
+          missingRows.slice(0, 3).map((row) => `${basename(row.item.path)}：${row.missing.join("、")}`).join("\n")
+        }${missingRows.length > 3 ? `\n… 等共 ${missingRows.length} 个文件` : ""}`
+      : "";
     const poster = match && match.poster_url
       ? `<img class="tmdb-poster group-poster" loading="lazy" decoding="async" src="${esc(posterSrc(match.poster_url, "w92"))}" onerror="this.onerror=null;this.src='${esc(match.poster_url)}'" alt="">`
       : `<div class="tmdb-poster group-poster"></div>`;
@@ -2191,6 +2207,7 @@
     if (hdr.display) badges.push(`<span class="badge ${hdr.dolby_vision ? "dv" : "hdr"}">${esc(hdr.display)}</span>`);
     if (video.bit_depth) badges.push(`<span class="badge">${esc(video.bit_depth)}bit</span>`);
     if (video.fps_text || video.fps) badges.push(`<span class="badge">${esc(fpsTag(video.fps_text || video.fps))}</span>`);
+    const score = match ? (missingFields.length ? "字段缺失" : Math.round((match.score || 0) * 100) + "%") : "";
     if (bestAudio.label) badges.push(`<span class="badge audio">${esc(shortAudioLabel(bestAudio.label))}</span>`);
     if (match && (match.platforms || []).length) badges.push(`<span class="badge web" title="TMDB 播放平台">${esc(match.platforms.join(" / "))}</span>`);
     const versionsBySeason = isTv ? versionSummary(group) : new Map();
@@ -2200,7 +2217,7 @@
       badges.push(`<span class="badge web" title="${esc(detail)}；各季内按版本子组分别匹配/补全">多版本</span>`);
     }
     if (media.container) badges.push(`<span class="badge">${esc(media.container)}</span>`);
-    if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingFields.join("、"))}">缺 ${esc(missingFields.join("/"))}</span>`);
+    if (missingFields.length) badges.push(`<span class="badge err" title="${esc(missingDetail)}">缺 ${esc(missingFields.join("/"))}</span>`);
     const matchLine = match
       ? `${type} · ${year || "年份未知"} <span class="score">${score}</span>`
       : candidates.length
@@ -2306,6 +2323,7 @@
             <div class="badge-row">${badges.join("")}${autoStatus ? `<span class="badge status ${esc(autoStatus)}" title="${esc(autoCurrent)}">${statusText(autoStatus)}${esc(autoProgress)}${pausedHint}</span>` : (!representative.error && !state.itemIssues[representative.path] ? "" : `<span class="badge err" title="${esc(representative.error || state.itemIssues[representative.path] || "")}">探测异常</span>`)}</div>
           </div>
           <div class="group-actions">
+            ${missingRows.length ? `<button class="btn tiny ghost" data-group-action="reprobe-missing" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : `补探缺字段（${missingRows.length}）`}</button>` : ""}
             ${group.some((item) => retryableProbeError(item)) ? `<button class="btn tiny ghost" data-group-action="reprobe" ${state.reprobeBusy ? "disabled" : ""}>${probing ? "探测中…" : "重试可恢复错误"}</button>` : ""}
             <button class="btn tiny ghost" data-group-action="plan" ${organized ? "disabled" : ""} ${state.scanTasks.some((task) => task.path === rootPath && ["queued", "running"].includes(task.status)) ? "disabled" : ""}>整理本组</button>
             <button class="btn tiny ghost" data-group-action="match"${organized ? " disabled" : ""}>${isTv ? "整剧匹配" : "匹配"}</button>
