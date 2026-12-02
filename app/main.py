@@ -1649,8 +1649,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                 password=settings.data.get("cd2_password", ""),
                 token=settings.data.get("cd2_token", ""),
             )
-            if not info or info["is_dir"]:
+            if not info:
                 raise HTTPException(status_code=404, detail="CD2 文件不存在")
+            if info["is_dir"]:
+                raise HTTPException(status_code=400, detail="该路径是目录；探测针对单个视频文件，目录请用「预览目录最终路径」")
             url = download_url(
                 settings.data.get("cd2_url") or "", path,
                 username=settings.data.get("cd2_username", ""),

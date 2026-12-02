@@ -89,7 +89,7 @@ function loadApp() {
       state, versionKey, versionGroups, versionSummary, seasonVersionItems,
       renderSeasonFiles, groupHtml, mergeManualEdits, openMatch, saveMatch,
       rebuildItemIndexes, clearRootScanState, toggleGroupCollapse,
-      readManualFieldEdits,
+      readManualFieldEdits, numSetting,
       setHooks(hooks) {
         if (hooks.api) api = hooks.api;
         if (hooks.refreshProposedBatch) refreshProposedBatch = hooks.refreshProposedBatch;
@@ -364,4 +364,17 @@ test('mixed field: explicitly picking a value unifies files even when it equals 
   element('match-fps').value = '';
   edits = app.readManualFieldEdits();
   assert.equal(edits.fps_tag, undefined);
+});
+
+test('numSetting: empty or invalid numeric settings fall back, explicit values kept', () => {
+  const { app, element } = loadApp();
+  element('set-threshold').value = '';
+  assert.equal(app.numSetting('set-threshold', 0.6), 0.6, 'empty falls back to saved value');
+  element('set-threshold').value = 'abc';
+  assert.equal(app.numSetting('set-threshold', 0.6), 0.6, 'invalid falls back');
+  element('set-threshold').value = '0.8';
+  assert.equal(app.numSetting('set-threshold', 0.6), 0.8);
+  // 显式输入 0 是用户意图，不回落（与「清空」区分）
+  element('set-threshold').value = '0';
+  assert.equal(app.numSetting('set-threshold', 0.6), 0);
 });

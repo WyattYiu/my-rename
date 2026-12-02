@@ -50,6 +50,8 @@
     expandAllByRoot: new Map(),
     scanPages: new Map(),
     scanStatusFilters: new Map(),
+    // 设置页有未保存修改时，切回设置页不回填旧值（避免覆盖输入）
+    settingsDirty: false,
     previewData: [],
     previewPage: 0,
     previewSort: "mtime_desc",
@@ -72,7 +74,6 @@
     batchId: null,
     cd2Status: null,
     cd2Verified: false,
-    rootsDraft: [],
     lastTemplateField: null,
     pathPickerMode: "dirs",
     pathPickerPurpose: "roots",
@@ -382,7 +383,8 @@
     });
     $$(".page").forEach((page) => page.classList.toggle("active", page.id === "page-" + name));
     if (name === "settings") {
-      fillSettings();
+      // 有未保存修改时不回填旧值，避免切页丢输入；保存后才会重置。
+      if (!state.settingsDirty) fillSettings();
       restoreSettingsTab();
     }
     if (name === "cd2") loadCd2().catch((error) => toast(error.message, true));
@@ -762,6 +764,10 @@
     $("#btn-probe-pick-dir").addEventListener("click", () => openPathPicker("dirs", "preview").catch((error) => toast(error.message, true)));
     $("#btn-preview-target").addEventListener("click", () => openPathPicker("dirs", "target").catch((error) => toast(error.message, true)));
     $("#btn-preview-dir").addEventListener("click", previewDirectory);
+    $("#btn-preview-cancel").addEventListener("click", () => {
+      state.previewCancelRequested = true;
+      $("#preview-state").textContent = "正在取消…";
+    });
     $("#directory-preview").addEventListener("click", (event) => {
       const pager = event.target.closest("[data-preview-page]");
       if (pager) {
@@ -888,6 +894,12 @@
       const statusFilter = event.target.closest("[data-scan-status-filter]");
       if (statusFilter) {
         state.scanStatusFilters.set(statusFilter.dataset.scanStatusFilter, statusFilter.value);
+        // 状态筛选与页签联动：选中的状态归属哪个页签就切过去，
+        // 避免「待处理」页签下选「已整理」永远为空。
+        if (statusFilter.value !== "all") {
+          const tabFor = { done: "done", skipped: "done" };
+          state.scanTabsByRoot.set(statusFilter.dataset.scanStatusFilter, tabFor[statusFilter.value] || "pending");
+        }
         // pageKey 是 root|tab|category 组合，需按前缀清理，否则翻页残留
         const prefix = `${statusFilter.dataset.scanStatusFilter}|`;
         for (const key of Array.from(state.scanPages.keys())) {
@@ -3650,6 +3662,10 @@
     if (mode === "organize" && !targetRoot) return toast("目录整理模式需要先选择目标目录", true);
     const button = $("#btn-preview-dir");
     setBusy(button, true, "扫描中…");
+    const cancelButton = $("#btn-preview-cancel");
+    cancelButton.classList.remove("hidden");
+    state.previewCancelRequested = false;
+    state.previewJobId = null;
     $("#directory-preview").innerHTML = "";
     state.previewLogText = `[preview] ${path}\n[preview] 创建扫描任务…`;
     $("#preview-state").textContent = "创建扫描任务…";
@@ -3659,8 +3675,13 @@
         body: { root: path, fast: false, mode },
       });
       const jobId = created.job_id;
+      state.previewJobId = jobId;
       let job = null;
       for (let attempt = 0; attempt < 3600; attempt += 1) {
+        if (state.previewCancelRequested) {
+          await api(`/api/jobs/${jobId}/cancel`, { method: "POST", body: {} }).catch(() => null);
+          throw new Error("已取消预览");
+        }
         job = await api(`/api/jobs/${jobId}`);
         const total = job.total || 0;
         $("#preview-state").textContent = `${job.message || "扫描中"} ${total ? `${job.done}/${total}` : ""}`;
@@ -3707,10 +3728,18 @@
       $("#preview-state").textContent = "预览完成";
       state.previewLogText += `\n[preview] 最终路径预览完成${plan.warnings?.length ? ` · 警告 ${plan.warnings.length} 条` : ""}`;
     } catch (error) {
-      $("#preview-state").textContent = error.message;
-      toast(error.message, true);
+      if (state.previewCancelRequested) {
+        $("#preview-state").textContent = "预览已取消";
+        toast("已取消目录预览，扫描任务已中断");
+      } else {
+        $("#preview-state").textContent = error.message;
+        toast(error.message, true);
+      }
     } finally {
       setBusy(button, false);
+      state.previewCancelRequested = false;
+      state.previewJobId = null;
+      $("#btn-preview-cancel").classList.add("hidden");
     }
   }
 
@@ -3802,8 +3831,8 @@
   }
 
   async function loadLocalPathDir(path, fallback = false) {
-    state.pathPickerPath = path;
-    state.pathPickerParent = "";
+    // 只更新显示，不提交 state.pathPickerPath：请求失败后
+    // 「选择目标 / 添加当前目录」不会用到不可访问的路径。
     $("#path-picker-path").textContent = path;
     $("#path-picker-list").innerHTML = `<div class="hint">读取中…</div>`;
     try {
@@ -3837,6 +3866,8 @@
         return;
       }
       $("#path-picker-list").innerHTML = `<div class="errtxt">${esc(error.message)}</div>`;
+      // 失败时标题回退到上一个成功路径，避免用户以为已进入该目录
+      $("#path-picker-path").textContent = state.pathPickerPath || path;
     }
   }
 
@@ -3898,10 +3929,13 @@
       state.settings = data.settings;
       await loadStatus();
       renderStatus();
-      if (state.tab === "settings") fillSettings();
+      if (state.tab === "settings" && !state.settingsDirty) fillSettings();
+      $("#path-picker-modal").close();
+      toast(`已添加 ${additions.length} 个扫描目录`);
+    } else {
+      $("#path-picker-modal").close();
+      toast("所选目录已在扫描列表中");
     }
-    $("#path-picker-modal").close();
-    toast(`已添加 ${paths.length} 个扫描目录`);
   }
 
   // ------------------------------------------------------------------ local CD2
@@ -4132,27 +4166,36 @@
     return Number.isFinite(n) && n > 0 ? n : 24;
   }
 
+  // 数字设置框：空/非法时回落到已保存值，绝不把 0 写进设置（阈值 0 = 全部接受）。
+  function numSetting(id, fallback) {
+    const raw = $("#" + id).value.trim();
+    if (raw === "") return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   async function saveSettings() {
     try {
-      const roots = (state.settings && state.settings.roots) || [];
+      const settings = state.settings || {};
+      const roots = settings.roots || [];
       const payload = {
         proxy_url: $("#set-proxy").value.trim(),
         tmdb_language: $("#set-tmdb-lang").value,
         tmdb_fallback_language: $("#set-tmdb-fallback").value,
-        tmdb_threshold: Number($("#set-threshold").value),
+        tmdb_threshold: numSetting("set-threshold", settings.tmdb_threshold),
         deep_hdr: $("#set-deep-hdr").value,
         audio_prefer_lang: $("#set-audio-lang").value.trim(),
-        max_parallel_scans: Number($("#set-max-scans").value),
-        concurrency: Number($("#set-concurrency").value),
-        probe_timeout: Number($("#set-timeout").value),
-        ffprobe_timeout: Number($("#set-ffprobe-timeout").value),
-        scan_interval: Number($("#set-scan-interval").value),
-        discover_batch_size: Number($("#set-discover-batch").value),
-        max_scan_files: Number($("#set-segment-size").value),
-        discover_batch_pause: Number($("#set-discover-pause").value),
-        probe_read_mb: Number($("#set-read-mb").value),
+        max_parallel_scans: numSetting("set-max-scans", settings.max_parallel_scans ?? 5),
+        concurrency: numSetting("set-concurrency", settings.concurrency),
+        probe_timeout: numSetting("set-timeout", settings.probe_timeout),
+        ffprobe_timeout: numSetting("set-ffprobe-timeout", settings.ffprobe_timeout ?? 6),
+        scan_interval: numSetting("set-scan-interval", settings.scan_interval ?? 3),
+        discover_batch_size: numSetting("set-discover-batch", settings.discover_batch_size ?? 100),
+        max_scan_files: numSetting("set-segment-size", settings.max_scan_files ?? 5000),
+        discover_batch_pause: numSetting("set-discover-pause", settings.discover_batch_pause ?? 3),
+        probe_read_mb: numSetting("set-read-mb", settings.probe_read_mb),
         probe_read_mb_remote: parseProbeReadMbRemote($("#set-read-mb-remote").value),
-        min_size_mb: Number($("#set-minsize").value),
+        min_size_mb: numSetting("set-minsize", settings.min_size_mb),
         movie_template: $("#set-movie-template").value,
         tv_template: $("#set-tv-template").value,
         movie_folder_template: $("#set-movie-folder-template").value,
@@ -4174,6 +4217,7 @@
       if (token) payload.tmdb_token = token;
       const data = await api("/api/settings", { method: "PUT", body: payload });
       state.settings = data.settings;
+      state.settingsDirty = false;
       await loadStatus();
       fillSettings();
       toast("设置已保存");
@@ -4199,45 +4243,6 @@
       $("#tmdb-state").textContent = error.message;
       toast(error.message, true);
     }
-  }
-
-  function collectRoots() {
-    return state.rootsDraft.map((root) => ({
-      name: root.name.trim() || basename(root.path) || "媒体库",
-      path: root.path,
-      provider: "cd2",
-    }));
-  }
-
-  function renderRootsEditor(roots) {
-    state.rootsDraft = (roots || []).map((root) => ({
-      name: root.name || basename(root.path) || "媒体库",
-      path: root.path || "/cloud",
-      provider: "cd2",
-    }));
-    renderRootCards();
-  }
-
-  function renderRootCards() {
-    const container = $("#roots-editor");
-    if (!state.rootsDraft.length) {
-      container.innerHTML = `<div class="empty">还没有媒体库，点“添加目录”选择 CD2 本地路径。</div>`;
-      return;
-    }
-    container.innerHTML = state.rootsDraft.map((root, index) => `
-      <div class="root-card" data-root-index="${index}">
-        <div class="root-provider-badge">CD2</div>
-        <div class="root-name" title="${esc(root.name)}">${esc(root.name)}</div>
-        <div class="root-path" title="${esc(root.path)}">${esc(root.path)}</div>
-        <button class="root-del" title="删除">×</button>
-      </div>`).join("");
-    container.querySelectorAll(".root-card").forEach((card) => {
-      const index = Number(card.dataset.rootIndex);
-      card.querySelector(".root-del").addEventListener("click", () => {
-        state.rootsDraft.splice(index, 1);
-        renderRootCards();
-      });
-    });
   }
 
   function bindStatic() {
@@ -4282,6 +4287,8 @@
     });
     renderFieldLibrary();
     $("#btn-save-settings").addEventListener("click", saveSettings);
+    // 设置页任意输入都标脏：切走再切回不回填旧值（fillSettings 会覆盖输入）
+    $("#page-settings").addEventListener("input", () => { state.settingsDirty = true; }, { passive: true });
     $("#btn-test-tmdb").addEventListener("click", testTmdb);
     $("#btn-clear-cache").addEventListener("click", async () => {
       if (!(await confirmDialog("清空媒体探测缓存和 TMDB 缓存？不会影响改名历史。", { title: "清空缓存", okText: "清空", danger: true }))) return;
@@ -4299,15 +4306,24 @@
     $("#match-tmdb-id").addEventListener("keydown", (event) => { if (event.key === "Enter") lookupMatchById(); });
     $("#match-query").addEventListener("keydown", (event) => { if (event.key === "Enter") searchMatch(); });
     $("#btn-match-save").addEventListener("click", saveMatch);
-    $("#btn-match-clear").addEventListener("click", () => {
-      if (state.matchPath) {
-        deleteOverride(state.matchPath);
-        const item = itemAt(state.matchPath);
-        if (item) item.match = null;
-        $("#match-modal").close();
-        renderItems();
-        toast("已清除匹配，计划将使用文件名识别结果");
+    $("#btn-match-clear").addEventListener("click", async () => {
+      const targets = (state.matchGroupPaths && state.matchGroupPaths.length ? state.matchGroupPaths : (state.matchPath ? [state.matchPath] : []));
+      if (!targets.length) return;
+      const scopeLabel = targets.length > 1 ? `整组 ${targets.length} 个文件的匹配` : "该文件的匹配";
+      if (!(await confirmDialog(`清除${scopeLabel}？\n\n之后将使用文件名识别结果，不会删除云盘文件；可用「匹配」重新设置。`, { title: "清除匹配", okText: "清除", danger: true }))) return;
+      for (const target of targets) {
+        state.overrides.delete(target);
+        const row = itemAt(target);
+        if (row) row.match = null;
       }
+      persistOverrides();
+      state.matchGroupPaths = null;
+      state.matchScope = "file";
+      state.matchDirty = false;
+      $("#match-modal").close();
+      await refreshProposedBatch(targets);
+      renderItems();
+      toast("已清除匹配，计划将使用文件名识别结果");
     });
 
     $("#plan-conflicts").addEventListener("change", (event) => {
@@ -4333,10 +4349,18 @@
     // Close native dialogs when clicking the backdrop.
     ["match-modal", "plan-modal", "media-modal"].forEach((id) => {
       const dialog = $("#" + id);
-      dialog.addEventListener("click", (event) => {
-        if (event.target === dialog) dialog.close();
+      dialog.addEventListener("click", async (event) => {
+        if (event.target !== dialog) return;
+        // 匹配弹窗有未保存修改时，点遮罩关闭前先确认，避免误触丢编辑。
+        if (id === "match-modal" && state.matchDirty) {
+          if (!(await confirmDialog("关闭将丢失未保存的修改？", { title: "放弃修改？", okText: "关闭", danger: true }))) return;
+        }
+        dialog.close();
       });
     });
+    // 弹窗内任意输入标脏；打开/保存/清除时重置。
+    $("#match-modal").addEventListener("input", () => { state.matchDirty = true; }, { passive: true });
+    $("#match-modal").addEventListener("close", () => { state.matchDirty = false; });
   }
 
   async function restoreLastScan() {
