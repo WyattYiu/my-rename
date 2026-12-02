@@ -156,7 +156,10 @@ def test_scan_cd2_fires_group_done_immediately_when_probes_complete(monkeypatch,
         root: [
             {"name": "Show.S01E01.mkv", "path": root + "/Show.S01E01.mkv", "is_dir": False, "size": 1000, "mtime": 1},
             {"name": "Show.S01E02.mkv", "path": root + "/Show.S01E02.mkv", "is_dir": False, "size": 1000, "mtime": 1},
-            {"name": "Movie.2024.mkv", "path": root + "/Movie.2024.mkv", "is_dir": False, "size": 1000, "mtime": 1},
+            {"name": "Movies", "path": root + "/Movies", "is_dir": True, "size": 0, "mtime": 1},
+        ],
+        root + "/Movies": [
+            {"name": "Movie.2024.mkv", "path": root + "/Movies/Movie.2024.mkv", "is_dir": False, "size": 1000, "mtime": 1},
         ],
     }
 
