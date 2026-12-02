@@ -296,3 +296,20 @@ test('single-version seasons stay flat and version selection honors edited seaso
   assert.deepEqual(app.seasonVersionItems([a, b], 2, app.versionKey(a)), [a]);
   assert.deepEqual(app.seasonVersionItems([a, b], 1, app.versionKey(a)), [b]);
 });
+
+test('version badges: fps gets suffix and diff fields highlight on every version', () => {
+  const { app } = loadApp();
+  const a = item('/lib/A.50fps.mkv', 'WEB-DL');
+  a.release.fps_hint = '50';
+  const b = item('/lib/B.60fps.mkv', 'WEB-DL', 1, 2);
+  b.release.fps_hint = '60';
+  app.state.expandedSeasons.add('dir:/lib:s1:v1');
+  app.state.expandedSeasons.add('dir:/lib:s1:v2');
+  const html = app.renderSeasonFiles('g0', 'dir:/lib', 1, [a, b], false, '');
+  // fps 分量展示时补「fps」后缀（versionKey 存的是裸数字 hint）
+  assert.match(html, /<span class="badge diff" title="版本拆分字段（版本间差异）">50fps<\/span>/);
+  assert.match(html, /<span class="badge diff" title="版本拆分字段（版本间差异）">60fps<\/span>/);
+  // 相同字段不高亮
+  assert.match(html, /<span class="badge" title="版本拆分字段">HDR10<\/span>/);
+  assert.match(html, /<span class="badge" title="版本拆分字段">1080p<\/span>/);
+});

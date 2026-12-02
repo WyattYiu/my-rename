@@ -2059,7 +2059,12 @@
     // 徽标必须直接展示这些分量并高亮差异：否则两个版本可能只差在
     // 片源 hint，而探测徽标完全一样，用户看不出区别。
     const versionComps = Array.from(versions.keys()).map((vk) => vk.split("|"));
-    const firstComps = versionComps[0] || [];
+    // 差异字段判定「双向」：分量在任意两个版本间不同，则该分量在所有
+    // 版本的徽标上都高亮。旧逻辑只对「与版本 1 不同」生效，版本 1 的
+    // 差异字段永远不高亮，看不出它在区分什么。
+    const compLen = Math.max(0, ...versionComps.map((c) => c.length));
+    const diffByIndex = Array.from({ length: compLen }, (_, i) =>
+      new Set(versionComps.map((c) => c[i] || "")).size > 1);
     let html = "";
     let index = 0;
     for (const [vk, items] of versions) {
@@ -2070,10 +2075,17 @@
       const vCollapsed = !state.expandedSeasons.has(versionId);
       const comps = vk.split("|");
       const tags = comps
-        .map((c, i) => c ? { text: c, diff: c !== firstComps[i] } : null)
+        .map((c, i) => {
+          if (!c) return null;
+          // fps 分量（versionKey 第 5 位）展示时补「fps」后缀，与探测徽标一致
+          const text = i === 4
+            ? (/fps$/i.test(c) ? c : (fpsTag(c) || `${c}fps`))
+            : c;
+          return { text, diff: !!diffByIndex[i] };
+        })
         .filter(Boolean);
       const tagHtml = tags.length
-        ? tags.map((t) => `<span class="badge${t.diff ? " diff" : ""}" title="版本拆分字段${t.diff ? "（与版本 1 不同）" : ""}">${esc(t.text)}</span>`).join("")
+        ? tags.map((t) => `<span class="badge${t.diff ? " diff" : ""}" title="版本拆分字段${t.diff ? "（版本间差异）" : ""}">${esc(t.text)}</span>`).join("")
         : `<span class="badge">默认版本</span>`;
       html += `<tr class="season-head version-head" data-season-id="${esc(versionId)}" data-group-id="${id}" data-season="${season}" data-version="${esc(vk)}">
         <td colspan="8">
